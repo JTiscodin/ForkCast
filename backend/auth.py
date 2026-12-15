@@ -24,15 +24,17 @@ from fastapi.responses import JSONResponse
 
 _SECRET_FILE = Path(__file__).parent / ".auth_secret"
 
-# Routes anyone may call: the health/mode probe, creating a user, the onboarding
-# quiz, and connecting the server's Swiggy account (needed before a user exists).
-# shortcut: /mcp/addresses and /im/search use the server's single Swiggy login, so
-# they stay open for onboarding; per-user Swiggy OAuth removes this in production.
-PUBLIC = {("POST", "/user"), ("GET", "/mode"), ("GET", "/daily/quiz"),
-          ("POST", "/auth/swiggy/start"), ("GET", "/auth/swiggy/status"),
-          ("GET", "/mcp/addresses"), ("GET", "/mcp/tools"), ("GET", "/im/search"),
+# Routes anyone may call: the health/mode probe, creating a user, the onboarding quiz.
+# shortcut: /mcp/addresses uses the server's single Swiggy login, so it stays open for
+# onboarding (street lines redacted); per-user Swiggy OAuth removes this in production.
+PUBLIC = {("POST", "/user"), ("GET", "/mode"), ("GET", "/daily/quiz"), ("GET", "/mcp/addresses"),
           ("GET", "/push/vapid-public-key"), ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/ping")}
-LOOPBACK_ONLY = {("POST", "/daily/nightly"), ("POST", "/auth/swiggy/logout")}   # server-wide Swiggy state
+# Server-wide Swiggy state. The OAuth callback is localhost:8765 on this machine, so only
+# its owner can finish a login; /mcp/tools and /im/search would be open proxies on the shared token.
+LOOPBACK_ONLY = {("POST", "/daily/nightly"), ("POST", "/auth/swiggy/logout"), ("POST", "/auth/swiggy/start"),
+                 ("GET", "/auth/swiggy/status"), ("GET", "/mcp/tools"), ("GET", "/im/search")}
+MAX_BODY = 8 * 1024 * 1024   # the 5 MB diet-plan upload, base64-encoded, plus JSON
+_TOKEN = re.compile(r"(\d{1,12})\.(\d{1,12})\.([0-9a-f]{64})", re.ASCII)
 _USER_PATH = re.compile(r"^/(?:daily|wallet)/(\d+)(?:/|$)")
 _PLAN_PATH = re.compile(r"^/plan/(\d+)(?:/|$)")
 _SLOT_PATH = re.compile(r"^/slot/(\d+)(?:/|$)")
@@ -48,7 +50,10 @@ def _secret():
             f.write(secrets.token_hex(32))
     except FileExistsError:
         pass
-    return _SECRET_FILE.read_text().strip().encode()
+    s = _SECRET_FILE.read_text().strip()
+    if len(s) < 32:   # an empty key (crash mid-write) would let anyone forge tokens: fail closed
+        raise RuntimeError(f"{_SECRET_FILE} is empty or too short: delete it or set FORKCAST_SECRET")
+    return s.encode()
 
 
 TTL_DAYS = 30
@@ -62,13 +67,13 @@ def user_from(header, now=None):
     """'Bearer <uid>.<exp>.<sig>' -> uid, or None if missing, forged or expired."""
     if not header or not header.startswith("Bearer "):
         return None
-    parts = header[7:].strip().split(".")
-    if len(parts) != 3 or not parts[1].isdigit():
+    # strict ASCII shape: a non-ASCII signature made compare_digest raise (an unauthenticated 500)
+    if not (m := _TOKEN.fullmatch(header[7:].strip())):
         return None
-    uid, exp, sig = parts
+    uid, exp, sig = m.groups()
     if int(exp) < (time.time() if now is None else now):
         return None
-    if not uid.isdigit() or not hmac.compare_digest(sig, token_for(uid, exp)):
+    if not hmac.compare_digest(sig, token_for(uid, exp)):
         return None
     return int(uid)
 
@@ -106,6 +111,12 @@ def middleware(get_conn):
     async def check(request, call_next):
         path = request.scope["path"]   # not request.url: that is built from the Host header, which a client sets
         key = (request.method, path)
+        # every route reads its whole body into memory (POST /user is public): cap it up front;
+        # a chunked body has no length to check, and browsers never send one
+        size = request.headers.get("content-length")
+        if (size is None and "transfer-encoding" in request.headers) or (
+                size is not None and (not size.isdigit() or int(size) > MAX_BODY)):
+            return _deny(413, "Request too large")
         if request.method == "OPTIONS" or key in PUBLIC:
             return await call_next(request)
         if key in LOOPBACK_ONLY:
@@ -132,7 +143,7 @@ def middleware(get_conn):
         if body:
             try:
                 data = json.loads(body)
-            except ValueError:
+            except (ValueError, RecursionError):   # deeply nested JSON; the route answers 400/422
                 data = None
             if isinstance(data, dict):
                 claimed.append(data.get("user_id"))

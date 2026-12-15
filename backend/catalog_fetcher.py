@@ -297,12 +297,15 @@ class CatalogFetcher:
             except Exception as e:  # noqa: BLE001 - enrichment is best-effort
                 print(f"[catalog] menu fetch {restaurant_id} p{page} failed: {e}")
                 break
-            for cat in (resp.get("categories") or []):
-                for item in (cat.get("items") or []):
-                    desc = item.get("description")
-                    if desc:
-                        out[str(item.get("name", "")).strip().lower()] = desc
-            if not resp.get("hasMore"):
+            # live menus arrive wrapped in "data", items also under subcategories (as app.menu_fn reads them)
+            data = resp.get("data", resp) if isinstance(resp, dict) else {}
+            for cat in (data.get("categories") or []):
+                for sub in [cat, *(cat.get("subcategories") or [])]:
+                    for item in (sub.get("items") or []):
+                        desc = item.get("description")
+                        if desc:
+                            out[str(item.get("name", "")).strip().lower()] = desc
+            if not data.get("hasMore"):
                 break
         return out
 
@@ -318,9 +321,8 @@ class CatalogFetcher:
 
         Real Swiggy fields (verified live): name, price, isVeg, menu_item_id,
         inStock, restaurant_id, restaurant_name, rating (string), hasAddons.
-        There is NO per-item category/mealType, so the meal_type is taken from
-        the QUERY SEED that surfaced this item (breakfast/lunch/dinner bucket);
-        a name that clearly reads as breakfast can override to breakfast.
+        There is NO per-item category/mealType: breakfast is decided by the
+        name; otherwise the seed's lunch/dinner bucket is kept.
         """
         try:
             if str(item.get("inStock", 1)) in ("0", "False", "false"):
@@ -336,11 +338,10 @@ class CatalogFetcher:
             image_url = (item.get("imageUrl") or item.get("image_url")
                          or item.get("imageId") or "")
             variants = _map_variants(item, price)
-            # meal_type: query seed is the source of truth; only override to
-            # breakfast when the name is unmistakably a breakfast dish.
-            mt = meal_type
-            if _looks_breakfast(name):
-                mt = "breakfast"
+            # meal_type comes from the NAME: a breakfast seed ("egg") also surfaces
+            # Egg Biryani / Egg Curry, which are lunch/dinner, not breakfast.
+            mt = ("breakfast" if _looks_breakfast(name)
+                  else "lunch" if meal_type == "breakfast" else meal_type)
             # Course decides whether this can BE a meal or only accompany one.
             # Without it a ₹10 "Tawa Roti" surfaced by the dinner seed scored
             # better than any real dish and filled the plan with bare bread.
@@ -439,19 +440,20 @@ def _is_veg(item):
     non-veg** — it is not a true boolean. Defaulting a missing value to True
     marked every chicken dish vegetarian, so a user asking for a non-veg plan
     got a 100% vegetarian catalog and the veg% stat read 92% on a plan full of
-    chicken searches. When the flag is absent, fall back to the dish name.
+    chicken searches. An absent flag therefore means NOT veg: guessing from the
+    name let "Gosht Korma" or "Akuri" (no meat word) through to veg users.
     """
+    cls = str(item.get("vegClassifier") or "").upper()
+    if cls in ("EGG", "NONVEG", "NON_VEG"):
+        return False   # an egg/non-veg classifier beats an isVeg flag that says otherwise
     for key in ("is_veg", "isVeg"):
         if item.get(key) is not None:
-            return bool(item[key])
-    if item.get("vegClassifier") is not None:
-        return str(item["vegClassifier"]).upper() == "VEG"
-    name = str(item.get("name", "")).lower()
-    return not any(kw in name for kw in _MEAT_NAME_KW)
+            return str(item[key]).strip().lower() in ("1", "true")   # bool("0") / bool("false") is True
+    return cls == "VEG"
 
 
 # ---- heuristics for mapping raw menu -> optimizer fields ----
-_BREAKFAST_KW = ("dosa", "idli", "poha", "paratha", "upma", "vada", "bhurji", "omelette", "pancake")
+_BREAKFAST_KW = ("dosa", "idli", "poha", "paratha", "upma", "vada", "bhurji", "omelette", "pancake", "sandwich")
 _MEAT_KW = ("chicken", "mutton", "egg", "fish", "prawn")
 _STAPLE_KW = ("paneer", "dal", "rajma", "chole", "biryani", "rice", "roti", "thali")
 

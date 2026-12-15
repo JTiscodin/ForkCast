@@ -16,7 +16,9 @@ PUSH_HOSTS = ("fcm.googleapis.com", "updates.push.services.mozilla.com", "notify
 def _push_host_ok(endpoint):
     u = urlparse(endpoint or "")
     host = (u.hostname or "").rstrip(".").lower()
-    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in PUSH_HOSTS)
+    # netloc must be the bare host: requests reads "https://10.0.0.1\@fcm.googleapis.com" as host 10.0.0.1
+    return (u.scheme == "https" and u.netloc.lower() == u.hostname
+            and any(host == h or host.endswith("." + h) for h in PUSH_HOSTS))
 
 _VAPID_FILE = Path(__file__).parent / ".vapid.json"
 _SENT = set()   # (user_id, date, slot) already reminded; shortcut: in-memory, a restart may resend once
@@ -90,7 +92,8 @@ def _send(sub, data, keys):
         raise ValueError("push endpoint not allowed")
     from pywebpush import webpush
     webpush({"endpoint": sub["endpoint"], "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]}},
-            json.dumps(data), vapid_private_key=keys["private"], vapid_claims={"sub": keys["subject"]})
+            json.dumps(data), vapid_private_key=keys["private"], vapid_claims={"sub": keys["subject"]},
+            timeout=10)   # one hung push service must not stall every user's reminders
 
 
 def tick(conn, now=None, send=_send):

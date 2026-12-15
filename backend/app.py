@@ -16,9 +16,9 @@ import os
 import re
 import time as _time
 import config  # noqa: F401 — loads .env before anything reads os.environ
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from db import init_db, get_conn
 import auth
@@ -76,16 +76,18 @@ def _build_client():
         return None
 
 
-def _init_runtime():
+def _init_runtime(keep_address=False):
     """(Re)build client + fetcher from current env/token. Safe to call anytime.
 
     Also resets the active address to the env default — after a login/logout
     the account (and its saved addresses) may have changed, so a pick from a
     previous session must not survive. The frontend re-syncs its pick via
-    POST /address right after onboarding / session restore.
+    POST /address right after onboarding / session restore. A token refresh
+    (keep_address) is the same account: a page left open keeps ordering to its pick.
     """
     _CATALOG_CACHE.clear()
-    STATE["address_id"] = ADDRESS_ID
+    if not keep_address:
+        STATE["address_id"] = ADDRESS_ID
     STATE["token_expired"] = False
     if STATE["mode"] == "mcp":
         client = _build_client()
@@ -105,9 +107,15 @@ def _init_runtime():
         STATE["fetcher"] = CatalogFetcher(mode="mock", address_id=ADDRESS_ID)
 
 
+import threading
+
 _CATALOG_CACHE = {}    # cache_key -> [Dish]
 _CATALOG_AT = {}       # cache_key -> fetch time (live TTL)
 CATALOG_TTL_S = int(os.environ.get("CATALOG_TTL_S", "1800"))
+CATALOG_RETRY_S = 300  # after a failed refresh, serve the old pool this long before trying again
+# one live build per catalogue at a time: the boot warm-up plus a first request used to build twice and
+# draw 429s. Per key: one lock made a non-veg user's first open wait behind the veg warm-up too.
+_CATALOG_LOCKS = {}   # cache_key -> Lock
 
 import hf_backup
 hf_backup.restore()   # Hugging Face Space: pull the DB snapshot before init_db (no-op locally)
@@ -119,8 +127,8 @@ app = FastAPI(title="Forkcast")
 # per-user tokens (auth.py); registered before CORS so CORS wraps its 403s
 app.middleware("http")(auth.middleware(get_conn))
 # only our own web app may call the API from a browser (FORKCAST_ORIGINS: comma-separated)
-app.add_middleware(CORSMiddleware, allow_origins=os.environ.get(
-    "FORKCAST_ORIGINS", "http://localhost:6001,http://localhost:3000").split(","), allow_methods=["*"],
+app.add_middleware(CORSMiddleware, allow_origins=[o.strip().rstrip("/") for o in os.environ.get(
+    "FORKCAST_ORIGINS", "http://localhost:6001,http://localhost:3000").split(",") if o.strip()], allow_methods=["*"],
                    allow_headers=["*"], expose_headers=["X-Forkcast-Token"])
 
 
@@ -184,29 +192,39 @@ def get_catalog(veg_only=False, high_protein=False):
     search_menu is address-scoped, so a pool built around one address is wrong
     for another (different restaurants, prices, availability).
     """
+    addr = STATE["address_id"]   # read once: a pool must be filed under the address it was built for
     key = (("veg" if veg_only else "all")
            + ("+protein" if high_protein else "")
-           + f"@{STATE['address_id']}")
+           + f"@{addr}")
     # live menus go stale (sold out, closed); refetch after the TTL so the daily
     # on-open stale check sees it. A failed refetch keeps the old pool.
-    expired = _live() and _time.time() - _CATALOG_AT.get(key, 0) > CATALOG_TTL_S
-    if key not in _CATALOG_CACHE or expired:
-        # Pass the CURRENT address explicitly — the fetcher's own address_id
-        # was baked in at construction and may predate the user's pick.
-        try:
-            fresh = STATE["fetcher"].fetch(
-                address_id=STATE["address_id"],
-                veg_only=veg_only, high_protein=high_protein)
-            # per-query failures (429s) are swallowed upstream and can yield an empty
-            # pool; caching that would blank every menu until the TTL ran out
-            if not fresh and _live():
-                raise RuntimeError("live catalog fetch returned no dishes")
-            _CATALOG_CACHE[key] = fresh
-            _CATALOG_AT[key] = _time.time()
-        except Exception:
-            if key not in _CATALOG_CACHE:
-                raise
+    def stale():
+        return key not in _CATALOG_CACHE or (
+            _live() and _time.time() - _CATALOG_AT.get(key, 0) > CATALOG_TTL_S)
+    if stale():
+        with _CATALOG_LOCKS.setdefault(key, threading.Lock()):
+            if stale():   # the build we waited on may have been this one
+                _refresh_catalog(key, addr, veg_only, high_protein)
     return _CATALOG_CACHE[key]
+
+
+def _refresh_catalog(key, addr, veg_only, high_protein):
+    # Pass the address explicitly — the fetcher's own address_id
+    # was baked in at construction and may predate the user's pick.
+    try:
+        fresh = STATE["fetcher"].fetch(
+            address_id=addr, veg_only=veg_only, high_protein=high_protein)
+        # per-query failures (429s) are swallowed upstream and can yield an empty
+        # pool; caching that would blank every menu until the TTL ran out
+        if not fresh and _live():
+            raise RuntimeError("live catalog fetch returned no dishes")
+        _CATALOG_CACHE[key] = fresh
+        _CATALOG_AT[key] = _time.time()
+    except Exception:
+        if key not in _CATALOG_CACHE:
+            raise
+        # keep the old pool; without this every request re-ran the whole failing fetch
+        _CATALOG_AT[key] = _time.time() - CATALOG_TTL_S + CATALOG_RETRY_S
 
 
 def _swap_catalog():
@@ -222,8 +240,8 @@ def _swap_catalog():
     pools = list(_CATALOG_CACHE.values())
     try:
         pools.append(get_catalog())
-    except RuntimeError:
-        pass  # live fetch unavailable; validate against the cached pools only
+    except Exception as e:  # noqa: BLE001 — live fetch unavailable (expired login, no address): cached pools only
+        _mark_expired_token(e)
     for dishes in pools:
         for d in dishes:
             by_id.setdefault(d.dish_id, d)
@@ -328,10 +346,10 @@ class SwapIn(BaseModel):
     variant: str = "regular"
 
 
-class UserIn(BaseModel):
-    name: str
-    area: str = None
-    address_id: str = None    # a saved Swiggy address: proves which Swiggy account this is
+class UserIn(BaseModel):   # public route: caps keep anonymous callers from storing megabytes per row
+    name: str = Field(max_length=100)
+    area: str = Field(None, max_length=100)
+    address_id: str = Field(None, max_length=200)    # a saved Swiggy address: proves which Swiggy account this is
 
 
 class ChatIn(BaseModel):
@@ -350,7 +368,8 @@ class AdjustIn(BaseModel):
 
 # ---------- endpoints ----------
 @app.post("/user")
-def create_user(body: UserIn, request: Request):
+def create_user(body: UserIn, request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"   # carries a token; the middleware skips public routes
     conn, w, _ = svc()
     try:
         # Sign-back-in is local only: the server holds ONE Swiggy login, so only the
@@ -513,6 +532,7 @@ def mcp_addresses(request: Request):
     if not isinstance(entries, list):
         entries = []
     out = []
+    local = auth.is_local(request)
     for a in entries:
         if not isinstance(a, dict):
             continue
@@ -521,11 +541,11 @@ def mcp_addresses(request: Request):
             continue  # an entry with no id can't be selected or ordered against
         out.append({
             "id": str(aid),
-            # the full street address is shown only on the owner's machine
-            "addressLine": (a.get("addressLine") or a.get("address") or a.get("label")) if auth.is_local(request) else None,
+            # the full street address is shown only on the owner's machine; "label" can hold it too
+            "addressLine": (a.get("addressLine") or a.get("address") or a.get("label")) if local else None,
             "addressCategory": a.get("addressCategory") or a.get("type"),
-            "addressTag": a.get("addressTag") or a.get("label"),
-            "label": a.get("label"),
+            "addressTag": a.get("addressTag") or (a.get("label") if local else None),
+            "label": a.get("label") if local else None,
         })
     return {"addresses": out}
 
@@ -1071,7 +1091,7 @@ def close_month(user_id: int, month: str):
 
 # ================= daily personalization (docs/SPEC-daily-personalization.md) =================
 import threading
-from datetime import date as _date, datetime as _dt
+from datetime import date as _date
 import daily
 import agent
 import push
@@ -1094,7 +1114,13 @@ def _im_client():
     if not _live():
         return None
     from instamart import InstamartClient
-    return InstamartClient(token=STATE["client"].token)
+    from swiggy_mcp import SwiggyMCPError
+    try:
+        return InstamartClient(token=STATE["client"].token)
+    except SwiggyMCPError as e:   # JWT ran out mid-session: every /daily route 500'd; ask for a login instead
+        if not _mark_expired_token(e):
+            raise
+        return None
 
 
 def _ensure_address():
@@ -1110,6 +1136,18 @@ def _ensure_address():
 
 
 _MENU_CACHE = {}
+_CACHE_MAX = 500   # _IM_CACHE is keyed by free text (chat searches): it must not grow forever
+
+
+def _cache_put(cache, key, rows):
+    """TTL cache write holding at most _CACHE_MAX entries: drops expired ones, then the oldest."""
+    now = _time.time()
+    if len(cache) >= _CACHE_MAX:
+        for k, (at, _) in sorted(list(cache.items()), key=lambda kv: kv[1][0]):   # list(): other requests write too
+            if now - at < CATALOG_TTL_S and len(cache) < _CACHE_MAX:
+                break
+            cache.pop(k, None)
+    cache[key] = (now, rows)
 
 
 def _daily_deps():
@@ -1126,7 +1164,7 @@ def _daily_deps():
             if hit and _time.time() - hit[0] < CATALOG_TTL_S:
                 return hit[1]
             rows = _ims(im, STATE["address_id"], q, limit=10)
-            _IM_CACHE[k] = (_time.time(), rows)
+            _cache_put(_IM_CACHE, k, rows)
             return rows
     def search_fn(query, veg_only, pages=1):
         f = STATE["fetcher"]
@@ -1155,7 +1193,7 @@ def _daily_deps():
                         rows.append({**it, "category": sub.get("title") or cat.get("title") or ""})
             if not data.get("hasMore"):
                 break
-        _MENU_CACHE[k] = (_time.time(), rows)
+        _cache_put(_MENU_CACHE, k, rows)
         return rows
 
     return {"dishes_fn": lambda veg_only: get_catalog(veg_only), "im_fn": im_fn, "search_fn": search_fn, "menu_fn": menu_fn,
@@ -1277,7 +1315,7 @@ class MemoryEditIn(BaseModel):
 
 
 class AgentIn(BaseModel):
-    message: str
+    message: str = Field(max_length=4000)   # goes to Gemini: bound the per-request token cost
 
 
 @app.get("/daily/quiz")
@@ -1301,6 +1339,12 @@ def daily_get_profile(user_id: int):
     return _daily(go)
 
 
+def _may_order_live(request):
+    """Real orders go on the server's one Swiggy login: only from the owner's machine, or anyone once
+    FORKCAST_ALLOW_LIVE=1 (per-user Swiggy sign-in)."""
+    return auth.is_local(request) or os.environ.get("FORKCAST_ALLOW_LIVE") == "1"
+
+
 @app.post("/daily/{user_id}/profile")
 def daily_save_profile(user_id: int, body: DailyProfileIn, request: Request):
     def go(conn, deps):
@@ -1309,7 +1353,7 @@ def daily_save_profile(user_id: int, body: DailyProfileIn, request: Request):
         # The server holds ONE Swiggy login. A visitor from the internet must never be
         # able to place real orders on it; only the owner's machine (or an explicit
         # FORKCAST_ALLOW_LIVE=1, once per-user Swiggy sign-in exists) can go live.
-        if body.mode == "live" and not (auth.is_local(request) or os.environ.get("FORKCAST_ALLOW_LIVE") == "1"):
+        if body.mode == "live" and not _may_order_live(request):
             raise ValueError("Live ordering is switched off on this server. Dry run still builds the real cart.")
         data = body.model_dump(exclude={"quiz_picks"})
         if not data.get("city") and not (daily.get_profile(conn, user_id) or {}).get("city"):
@@ -1325,9 +1369,10 @@ def daily_save_profile(user_id: int, body: DailyProfileIn, request: Request):
         # a profile change (weekday diet, allergies…) invalidates unordered menus from today
         # on; the live/dry-run switch alone changes no card, so it keeps them
         if set(body.model_dump(exclude_none=True)) - {"mode", "quiz_picks"} or body.quiz_picks:
-            conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=? AND id NOT IN ("
-                         "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id)",
-                         (user_id, _date.today().isoformat()))
+            conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=? AND id NOT IN ("   # a failed order keeps nothing
+                         "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id "
+                         "WHERE o.status IN ('placed','dry_run','unknown'))",
+                         (user_id, daily.local_now().date().isoformat()))
             conn.commit()
         return {"profile": p, "history_items": pulled}
     return _daily(go)
@@ -1336,8 +1381,9 @@ def daily_save_profile(user_id: int, body: DailyProfileIn, request: Request):
 @app.get("/daily/{user_id}/today")
 def daily_today(user_id: int, day: str = None):
     def go(conn, deps):
-        d = _date.fromisoformat(day) if day else _date.today()
-        v = daily.today(conn, user_id, d, _dt.now(), deps["dishes_fn"], deps["im_fn"],
+        now = daily.local_now()
+        d = _date.fromisoformat(day) if day else now.date()
+        v = daily.today(conn, user_id, d, now, deps["dishes_fn"], deps["im_fn"],
                         deps["stock_fn"])
         if v is None:
             raise HTTPException(404, "no daily profile")
@@ -1348,7 +1394,7 @@ def daily_today(user_id: int, day: str = None):
 @app.post("/daily/{user_id}/regenerate")
 def daily_regenerate(user_id: int, slot: str = None):
     def go(conn, deps):
-        daily.build_day(conn, user_id, _date.today(), deps["dishes_fn"], deps["im_fn"],
+        daily.build_day(conn, user_id, daily.local_now().date(), deps["dishes_fn"], deps["im_fn"],
                         slots=[slot] if slot else None)
         return {"ok": True}
     return _daily(go)
@@ -1377,8 +1423,11 @@ def daily_order(user_id: int, card_id: int, request: Request, preview: bool = Fa
     pick = address_id if address_id and auth.is_local(request) else None
 
     def go(c, d):
-        if not preview and not _live() and (daily.get_profile(c, user_id) or {}).get("mode") == "live":
+        live = not preview and (daily.get_profile(c, user_id) or {}).get("mode") == "live"
+        if live and not _live():
             raise ValueError("Swiggy isn't connected, so no real order can be placed. Connect Swiggy and try again.")
+        if live and not _may_order_live(request):   # per order: a profile set live while it was allowed stays live
+            raise ValueError("Live ordering is switched off on this server. Switch to dry run: it still builds the real cart.")
         return daily.order(c, user_id, card_id, d["food_exec"], d["im_client"],
                            pick or d["address_id"], confirm=True, preview=preview)
     return _daily(go)
@@ -1419,7 +1468,7 @@ def daily_log(user_id: int, body: LogIn):
         else:
             names = ["home meal" if body.kind == "home" else "outside meal"]
         src = "chat_log" if body.kind == "chat" else "nudge"
-        return daily.log_food(conn, user_id, _date.today(), body.slot, src, names)
+        return daily.log_food(conn, user_id, daily.local_now().date(), body.slot, src, names)
     return _daily(go)
 
 
@@ -1429,7 +1478,8 @@ def daily_quality(user_id: int):
     import plan_quality
 
     def go(conn, deps):
-        v = daily.today(conn, user_id, _date.today(), _dt.now(), deps["dishes_fn"], deps["im_fn"])
+        now = daily.local_now()
+        v = daily.today(conn, user_id, now.date(), now, deps["dishes_fn"], deps["im_fn"])
         if v is None:
             raise HTTPException(404, "no daily profile")
         issues = plan_quality.check_day(conn, v)
@@ -1482,6 +1532,7 @@ def daily_diet_plan_apply(user_id: int, body: DietPlanApplyIn):
 def daily_delete_account(user_id: int):
     """Account deletion: erases the user's profile, plans, feedback, orders and memory."""
     _daily(lambda c, d: daily.delete_user(c, user_id))
+    agent.forget_user(user_id)
     return {"deleted": user_id}
 
 
@@ -1511,7 +1562,7 @@ def run_nightly():
     """Refresh token -> recompute weights -> memory MD -> tomorrow's menus."""
     import swiggy_auth
     if STATE["mode"] == "mcp" and swiggy_auth.refresh():
-        _init_runtime()
+        _init_runtime(keep_address=True)
     conn = get_conn()
     try:
         deps = _daily_deps()
@@ -1529,7 +1580,7 @@ NIGHTLY_HOUR = int(os.environ.get("DAILY_NIGHTLY_HOUR", "2"))
 def _scheduler():
     last = None
     while True:
-        now = _dt.now()
+        now = daily.local_now()   # DAILY_NIGHTLY_HOUR is Indian time, even on a UTC host
         if now.hour == NIGHTLY_HOUR and last != now.date():
             last = now.date()
             try:
@@ -1545,13 +1596,15 @@ if os.environ.get("DAILY_SCHEDULER", "1") == "1":
 
 def _push_loop():
     while True:
-        conn = get_conn()
-        try:
+        conn = None
+        try:   # get_conn inside the try: one failed connect must not kill the thread for good
+            conn = get_conn()
             push.tick(conn)
         except Exception as e:  # noqa: BLE001 — keep the reminder loop alive
             print(f"[push] tick failed: {e}")
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         _time.sleep(60 - _time.time() % 60 + 1)   # wake just after each minute boundary
 
 

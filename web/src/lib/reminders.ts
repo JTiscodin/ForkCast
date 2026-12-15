@@ -51,9 +51,15 @@ export async function enablePush(userId: number): Promise<boolean> {
   const reg = await navigator.serviceWorker.register("/sw.js");
   await navigator.serviceWorker.ready;
   const { key } = await api.vapidKey();
-  const sub =
-    (await reg.pushManager.getSubscription()) ??
-    (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) }));
+  const appKey = b64ToBytes(key);
+  let sub = await reg.pushManager.getSubscription();
+  const subKey = sub?.options.applicationServerKey;
+  // a server whose disk was reset made a new key: pushes signed with it never reach the old subscription
+  if (sub && (!subKey || new Uint8Array(subKey).join() !== appKey.join())) {
+    await sub.unsubscribe();
+    sub = null;
+  }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
   await api.pushSubscribe(userId, sub.toJSON());
   try {
     localStorage.setItem(PUSH_KEY, "1");

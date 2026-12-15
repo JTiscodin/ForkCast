@@ -42,11 +42,11 @@ def test_explicit_isveg_false_is_respected():
     assert CF._is_veg({"name": "Anything", "isVeg": False}) is False
 
 
-def test_veg_name_without_flag_stays_veg():
-    """A missing flag falls back to the NAME — veg dishes must survive that."""
-    assert CF._is_veg({"name": "Masala Dosa"}) is True
-    assert CF._is_veg({"name": "Paneer Butter Masala"}) is True
-    assert CF._is_veg({"name": "Veg Dum Biryani Bowl"}) is True
+def test_missing_flag_is_not_veg_whatever_the_name():
+    """Swiggy flags every veg item, so a missing flag is non-veg even when the
+    name has no meat word (Gosht Korma, Akuri); veg dishes carry isVeg=True."""
+    assert CF._is_veg({"name": "Gosht Korma"}) is False
+    assert CF._is_veg({"name": "Masala Dosa", "isVeg": True}) is True
 
 
 # ---- seed queries (cause 1) ----------------------------------------------

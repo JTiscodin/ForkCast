@@ -129,6 +129,8 @@ export interface ChatAnswer {
   /** Google's Search Suggestions chip (HTML), shown with grounded answers as the Gemini API terms require. */
   suggest_html?: string;
   maps_url?: string;
+  /** The user asked to order this card: chat shows "Review order", which opens the card's own order step. */
+  order_card_id?: number;
 }
 
 export interface MemoryBullet {

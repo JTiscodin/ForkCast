@@ -63,10 +63,13 @@ export function DailyOnboarding({
   userId,
   initial,
   onDone,
+  onCancel,
 }: {
   userId: number;
   initial?: DailyProfile | null;
   onDone: (p: DailyProfile) => void;
+  /** Editing only: leave without saving. */
+  onCancel?: () => void;
 }) {
   const [diet, setDiet] = useState<DietType>(initial?.diet_type ?? "veg");
   const [overrides, setOverrides] = useState<Record<string, DietType>>(initial?.weekday_overrides ?? {});
@@ -109,6 +112,10 @@ export function DailyOnboarding({
     };
   }, [diet]);
 
+  // Saved picks from another diet's list have no chip here, so they must not use up the 5.
+  const inQuiz = (p: string) => quiz.some((d) => d.toLowerCase() === p.toLowerCase());
+  const shownPicks = picks.filter(inQuiz).length;
+
   const toggleAllergy = (name: string) =>
     setAllergies((a) =>
       a.some((x) => x.name === name) ? a.filter((x) => x.name !== name) : [...a, { name, severe: SEVERE_DEFAULT.has(name) }]
@@ -148,7 +155,8 @@ export function DailyOnboarding({
         slots,
         windows,
         city: city || null,
-        quiz_picks: picks.filter((p) => !saved.includes(p.toLowerCase())),   // only new picks are learned again
+        // only new picks from the current diet's list (a pick made before switching to veg must not be learned)
+        quiz_picks: picks.filter((p) => inQuiz(p) && !saved.includes(p.toLowerCase())),
       });
       if (r.history_items) toast.success(`Learned from ${r.history_items} of your past Swiggy and Instamart orders`);
       onDone(r.profile);
@@ -276,15 +284,25 @@ export function DailyOnboarding({
                 const want = e.target.checked;
                 if (want && "Notification" in window && Notification.permission !== "granted") {
                   if ((await Notification.requestPermission()) !== "granted") {
-                    toast.error("Your browser blocked notifications. Allow them in site settings to get reminders.");
+                    toast.error("Notifications are off for Forkcast. Allow them in your browser's site settings to get reminders.");
                     return;
+                  }
+                }
+                if (!want) {
+                  try {
+                    await disablePush(userId);
+                  } catch {
+                    // the server still pushes, so the switch must stay on
+                    return toast.error("Couldn't turn off reminders. Check your connection and try again.");
                   }
                 }
                 setReminders(want);
                 setRemind(want);
-                // push failing (unsupported browser, no HTTPS) leaves the in-page reminder working
-                if (want) enablePush(userId).catch(() => {});
-                else disablePush(userId).catch(() => toast.error("Couldn't turn off reminders. Check your connection and try again."));
+                // push failing (unsupported browser, no HTTPS, server down) leaves the in-page reminder working
+                if (want)
+                  enablePush(userId).catch(() =>
+                    toast.info("Reminders will show only while Forkcast is open in this browser.")
+                  );
               }}
               className="mt-0.5 size-4 accent-brand-500"
             />
@@ -300,7 +318,7 @@ export function DailyOnboarding({
         </div>
       </Section>
 
-      <Section n={7} title={`Pick up to 5 dishes you love (${picks.length}/5)`}>
+      <Section n={7} title={`Pick up to 5 dishes you love (${shownPicks}/5)`}>
         {quiz.map((d) => (
           <Chip
             key={d}
@@ -308,7 +326,7 @@ export function DailyOnboarding({
             onClick={() =>
               setPicks((p) => {
                 const same = (x: string) => x.toLowerCase() === d.toLowerCase();
-                return p.some(same) ? p.filter((x) => !same(x)) : p.length < 5 ? [...p, d] : p;
+                return p.some(same) ? p.filter((x) => !same(x)) : p.filter(inQuiz).length < 5 ? [...p, d] : p;
               })
             }
           >
@@ -325,9 +343,16 @@ export function DailyOnboarding({
 
       {/* sticky on phones so saving never needs a scroll to the bottom */}
       <div className="sticky bottom-0 -mx-4 bg-gradient-to-t from-background via-background to-transparent px-4 pb-4 pt-6 sm:static sm:mx-0 sm:bg-none sm:p-0">
-        <Button onClick={save} disabled={saving} size="lg" className="w-full sm:w-auto">
-          {saving ? "Saving…" : "Show my meals for today"}
-        </Button>
+        <div className="flex gap-2">
+          {initial && onCancel && (
+            <Button variant="outline" onClick={onCancel} disabled={saving} size="lg">
+              Cancel
+            </Button>
+          )}
+          <Button onClick={save} disabled={saving} size="lg" className="flex-1 sm:flex-none">
+            {saving ? "Saving…" : initial ? "Save" : "Show my meals for today"}
+          </Button>
+        </div>
       </div>
     </div>
   );

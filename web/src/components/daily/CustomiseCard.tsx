@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Minus, Plus, ShoppingBasket, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 
@@ -20,6 +20,17 @@ export function CustomiseCard({ userId, card, onSaved }: { userId: number; card:
   const [addQty, setAddQty] = useState<Record<string, number>>({});
   const [saving, setSaving] = useState(false);
   const [q, setQ] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const moved = useRef(false); // not on mount: every card renders this button
+
+  // the button and the panel replace each other: move focus with them so it isn't dropped on the page
+  useEffect(() => {
+    if (open) {
+      moved.current = true;
+      panel.current?.focus();
+    } else if (moved.current) trigger.current?.focus();
+  }, [open]);
 
   useEffect(() => {
     if (!open || opts) return;
@@ -35,6 +46,7 @@ export function CustomiseCard({ userId, card, onSaved }: { userId: number; card:
   function start() {
     setQty(Object.fromEntries(card.items.filter((i) => i.side).map((i) => [i.id, i.quantity ?? 1])));
     setAddQty(Object.fromEntries(card.items.filter((i) => i.addon).map((i) => [i.id, i.quantity ?? 1])));
+    setQ("");
     setOpen(true);
   }
 
@@ -47,15 +59,14 @@ export function CustomiseCard({ userId, card, onSaved }: { userId: number; card:
   }, [opts, qty, addQty, main, card.price]);
 
   async function save() {
+    if (!opts) return;
     setSaving(true);
     try {
+      // Only listed items: a current side or add-on that's no longer offered isn't shown or
+      // counted in the total, and sending it makes the server refuse every save.
       await api.editCard(userId, card.id, {
-        sides: Object.entries(qty)
-          .filter(([, n]) => n > 0)
-          .map(([id, quantity]) => ({ id, quantity })),
-        addons: Object.entries(addQty)
-          .filter(([, n]) => n > 0)
-          .map(([id, quantity]) => ({ id, quantity })),
+        sides: opts.sides.filter((o) => (qty[o.id] ?? 0) > 0).map((o) => ({ id: o.id, quantity: qty[o.id] })),
+        addons: opts.addons.filter((a) => (addQty[a.id] ?? 0) > 0).map((a) => ({ id: a.id, quantity: addQty[a.id] })),
       });
       toast.success("Updated");
       setOpen(false);
@@ -69,7 +80,7 @@ export function CustomiseCard({ userId, card, onSaved }: { userId: number; card:
 
   if (!open) {
     return (
-      <button type="button" onClick={start} className={cn(focusRing, "inline-flex w-fit items-center gap-1.5 rounded-full text-xs font-bold text-brand-600 hover:underline dark:text-brand-400")}>
+      <button ref={trigger} type="button" onClick={start} className={cn(focusRing, "inline-flex w-fit items-center gap-1.5 rounded-full text-xs font-bold text-brand-600 hover:underline dark:text-brand-400")}>
         <SlidersHorizontal className="size-3.5" aria-hidden /> Change sides and add-ons
       </button>
     );
@@ -79,10 +90,19 @@ export function CustomiseCard({ userId, card, onSaved }: { userId: number; card:
   const groups = [...new Set(shown.map((o) => o.group ?? "Sides"))];
 
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-brand-500/40 bg-brand-500/5 p-3 text-[13px]">
+    <div
+      ref={panel}
+      tabIndex={-1}
+      role="group"
+      aria-label="Change sides and add-ons"
+      className={cn(focusRing, "flex flex-col gap-3 rounded-xl border border-brand-500/40 bg-brand-500/5 p-3 text-[13px]")}
+    >
       {!opts ? (
         <p className="flex items-center gap-2 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading the menu…
+          <button type="button" onClick={() => setOpen(false)} className={cn(focusRing, "ml-auto rounded-lg px-3 py-1.5 font-bold")}>
+            Cancel
+          </button>
         </p>
       ) : (
         <>

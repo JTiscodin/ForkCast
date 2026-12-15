@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MotionConfig } from "framer-motion";
-import { Loader2 } from "lucide-react";
+import { CloudOff, Loader2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 
-import { api } from "@/lib/api";
+import { api, ApiError, OFFLINE } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 import type { DailyProfile, SwiggyAddress } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Onboarding } from "@/components/app/Onboarding";
@@ -24,6 +25,8 @@ export default function Home() {
   const [needsAuth, setNeedsAuth] = useState(false);
   // Until /mode answers we don't know whether the Connect Swiggy step is needed.
   const [modeKnown, setModeKnown] = useState(false);
+  const [modeFailed, setModeFailed] = useState(false);   // server unreachable: no step can work
+  const [modeTry, setModeTry] = useState(0);
   const [address, setAddress] = useState<SwiggyAddress | null>(null);
   const [ready, setReady] = useState<boolean>(false); // onboarding complete
 
@@ -68,6 +71,7 @@ export default function Home() {
         if (cancelled) return;
         setLive(m.live);
         setNeedsAuth(Boolean(m.needs_auth));
+        setModeFailed(false);
         setModeKnown(true);
         // Boot with a dead saved JWT: back to the Connect step.
         if (m.token_expired && !m.live) handleTokenExpired();
@@ -76,6 +80,7 @@ export default function Home() {
         if (!cancelled) {
           setLive(false);
           setNeedsAuth(false);
+          setModeFailed(true);
           setModeKnown(true);
         }
       });
@@ -83,7 +88,7 @@ export default function Home() {
     return () => {
       cancelled = true;
     };
-  }, [handleTokenExpired]);
+  }, [handleTokenExpired, modeTry]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -145,8 +150,8 @@ export default function Home() {
         if (addr?.id) {
           api.setAddress(addr.id).catch(() => {});
         }
-      } catch {
-        toast.error("Couldn't start your session. Check your connection and try again.");
+      } catch (e) {
+        toast.error(e instanceof ApiError && e.status === 0 ? OFFLINE : "Couldn't start your session. Try again.");
       }
     },
     []
@@ -154,43 +159,47 @@ export default function Home() {
 
   // undefined = still loading, null = no daily profile yet -> onboarding form
   const [dailyProfile, setDailyProfile] = useState<DailyProfile | null | undefined>(undefined);
-  const [profileFailed, setProfileFailed] = useState(false);   // a load failed; still retrying
+  const [profileFailed, setProfileFailed] = useState(false);
+  const [profileTry, setProfileTry] = useState(0);
   const [view, setView] = useState<"today" | "you" | "setup">("today");
   useEffect(() => {
     if (!ready || !userId) return;
     let stop = false;
-    let timer: ReturnType<typeof setTimeout>;
     // A failed load must not look like "no profile": that would open first-run setup and saving it would wipe saved allergies.
-    const load = (wait: number) =>
-      api
-        .dailyProfile(userId)
-        .then((r) => !stop && setDailyProfile(r.profile))
-        .catch(() => {
-          if (stop) return;
-          setProfileFailed(true);
-          timer = setTimeout(() => load(Math.min(wait * 2, 15000)), wait);
-        });
-    load(1000);
+    api
+      .dailyProfile(userId)
+      .then((r) => !stop && setDailyProfile(r.profile))
+      .catch(() => !stop && setProfileFailed(true));
     return () => {
       stop = true;
-      clearTimeout(timer);
     };
-  }, [ready, userId]);
+  }, [ready, userId, profileTry]);
 
   // Re-read the profile before editing: Today can change it (a diet-plan upload adds
-  // allergies), and saving the stale copy from boot would drop them.
+  // allergies), and saving the stale copy from boot would drop them. No fresh copy, no form.
   const editProfile = useCallback(async () => {
     if (!userId) return;
     try {
       setDailyProfile((await api.dailyProfile(userId)).profile);
-    } catch {
-      toast.error("Couldn't load your latest preferences. Check them before saving.");
+      setView("setup");
+    } catch (e) {
+      toast.error(e instanceof ApiError && e.status === 0 ? OFFLINE : "Couldn't load your preferences. Try again.");
     }
-    setView("setup");
   }, [userId]);
 
   if (!ready || !userId) {
     if (!modeKnown) return <Spinner className="min-h-dvh bg-background" />;
+    if (modeFailed) {
+      return (
+        <ServerDown
+          className="min-h-dvh bg-background"
+          onRetry={() => {
+            setModeKnown(false);
+            setModeTry((n) => n + 1);
+          }}
+        />
+      );
+    }
     return (
       // MotionConfig reducedMotion="user" makes every framer-motion animation
       // in the tree (bubble springs, chip pops, entrances) honor the OS
@@ -235,11 +244,22 @@ export default function Home() {
         <AppHeader live={live} address={address} />
         {tabs}
         {dailyProfile === undefined ? (
-          <Spinner className="flex-1" note={profileFailed ? "Can't reach Forkcast, retrying…" : undefined} />
+          profileFailed ? (
+            <ServerDown
+              className="flex-1"
+              onRetry={() => {
+                setProfileFailed(false);
+                setProfileTry((n) => n + 1);
+              }}
+            />
+          ) : (
+            <Spinner className="flex-1" />
+          )
         ) : dailyProfile === null || view === "setup" ? (
           <DailyOnboarding
             userId={userId}
             initial={dailyProfile}
+            onCancel={() => setView("today")}
             onDone={(p) => {
               setDailyProfile(p);
               setView("today");
@@ -259,12 +279,28 @@ export default function Home() {
   );
 }
 
-/** Centered loading spinner; `note` shows visible text next to it. */
-function Spinner({ note, className }: { note?: string; className?: string }) {
+/** Centered loading spinner. */
+function Spinner({ className }: { className?: string }) {
   return (
     <div role="status" className={cn("flex items-center justify-center gap-2 p-6 text-sm text-muted-foreground", className)}>
       <Loader2 className="size-5 animate-spin" strokeWidth={2.4} aria-hidden />
-      {note ?? <span className="sr-only">Loading</span>}
+      <span className="sr-only">Loading</span>
+    </div>
+  );
+}
+
+/** The backend didn't answer: say so plainly and let the user retry. */
+function ServerDown({ onRetry, className }: { onRetry: () => void; className?: string }) {
+  return (
+    <div role="alert" className={cn("flex flex-col items-center justify-center gap-3 p-6 text-center", className)}>
+      <CloudOff className="size-8 text-muted-foreground" strokeWidth={2} aria-hidden />
+      <p className="font-heading text-lg font-extrabold">Can&apos;t reach the Forkcast server</p>
+      <p className="max-w-sm text-sm text-muted-foreground">
+        It may be starting up, or your connection may be down. Try again in a minute.
+      </p>
+      <Button onClick={onRetry}>
+        <RefreshCw strokeWidth={2.4} aria-hidden /> Try again
+      </Button>
     </div>
   );
 }

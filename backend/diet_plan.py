@@ -109,8 +109,10 @@ def apply(conn, user_id, proposal):
     for word in dict.fromkeys(w for a in p["avoid"] for w in [a, *AVOID_MEANS.get(a, ())]):
         daily.record(conn, user_id, "diet_plan", "ingredient", word, value=-3)
     # today's unordered menus are stale now
-    conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=date('now','localtime') AND id NOT IN ("
-                 "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id)", (user_id,))
+    conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=? AND id NOT IN ("   # a failed order keeps nothing
+                 "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id "
+                 "WHERE o.status IN ('placed','dry_run','unknown'))",
+                 (user_id, daily.local_now().date().isoformat()))
     conn.commit()
     daily.write_memory_md(conn, user_id)
     return daily.get_profile(conn, user_id)

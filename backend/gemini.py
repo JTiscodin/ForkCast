@@ -8,6 +8,7 @@ or any network/parse error occurs.
 """
 import os
 import json
+import time
 import urllib.request
 
 # Model choice is driven by WHICH QUOTA a model is limited by, not by how smart
@@ -31,8 +32,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODELS = [
     m.strip() for m in os.environ.get(
         "GEMINI_FALLBACK_MODELS",
-        "gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-flash-lite-latest,"
-        "gemini-3.5-flash,gemini-2.5-flash"
+        # not gemini-2.5-flash-lite: retired (404), and a non-quota failure ends the chain
+        "gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash,gemini-2.5-flash"
     ).split(",") if m.strip()
 ]
 
@@ -56,11 +57,14 @@ def chat(prompt, system=None, timeout=30, file=None) -> str:
     if not has_key():   # the one switch: tests turn Gemini off by patching has_key
         return ""
     key = os.environ["GEMINI_API_KEY"]
+    end = time.monotonic() + timeout   # timeout covers the whole chain, not each model
 
     for model in [GEMINI_MODEL] + FALLBACK_MODELS:
         if model in _EXHAUSTED:
             continue
-        text, quota_spent = _call(model, key, prompt, system, timeout, file)
+        if end - time.monotonic() < 1:
+            break
+        text, quota_spent = _call(model, key, prompt, system, end - time.monotonic(), file)
         if text:
             return text
         if quota_spent == "day":
@@ -102,6 +106,7 @@ def _text(data):
 
 # Grounding with Google Search has its own per-model quota. Measured on this key
 # (2026-11): gemini-2.5-flash allows it on the free tier, the 3.x flash models 429.
+# The second is tried only after the first failed: on a free key one quick 429, on a paid key a backup.
 SEARCH_MODELS = [m.strip() for m in os.environ.get(
     "GEMINI_SEARCH_MODELS", "gemini-2.5-flash,gemini-3.5-flash-lite").split(",") if m.strip()]
 
@@ -117,8 +122,11 @@ def search(prompt, timeout=30):
         return "", [], ""
     key = os.environ["GEMINI_API_KEY"]
     body = {"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}
+    end = time.monotonic() + timeout
     for model in SEARCH_MODELS:   # any failure (quota, retired model) is worth the next model
-        data, _ = _post(model, key, body, timeout)
+        if end - time.monotonic() < 1:
+            break
+        data, _ = _post(model, key, body, end - time.monotonic())
         text, cand = _text(data)
         if text:
             meta = cand.get("groundingMetadata") or {}

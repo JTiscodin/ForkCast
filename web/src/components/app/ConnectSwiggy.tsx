@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
 
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Loader2, ExternalLink, ShieldCheck } from "lucide-react";
 
@@ -23,41 +23,56 @@ export function ConnectSwiggy({ onConnected }: { onConnected: () => void }) {
     };
   }, []);
 
+  const stopPolling = () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = null;
+  };
+
   const connect = async () => {
+    stopPolling();   // "Connect" again after the tab was closed restarts cleanly
     setPhase("running");
     // opened synchronously in the click so the browser allows it; pointed at Swiggy
     // once the backend has the login URL. A tab we opened can close itself afterwards.
     const popup = window.open("about:blank", "swiggy-login");
     let sent = false;
-    try {
-      await api.authStart(Boolean(popup));
-    } catch {
+    let misses = 0;
+    const fail = (msg = "Swiggy sign-in didn't finish. Try again.") => {
+      stopPolling();
       popup?.close();   // don't leave a blank tab behind
       setPhase("failed");
-      toast.error("Swiggy sign-in didn't finish. Try again.");
-      return;
+      toast.error(msg);
+    };
+    try {
+      await api.authStart(Boolean(popup));
+    } catch (e) {
+      return fail(e instanceof ApiError && e.status === 0 ? e.message : undefined);
     }
+    stopPolling();
     // poll status until connected / failed
     pollRef.current = setInterval(async () => {
       try {
         const s = await api.authStatus();
+        misses = 0;
         if (popup && s.url && !sent) {
           sent = true;
           popup.location.href = s.url;
         }
-        if (s.live || s.status === "connected") {
+        if (s.live) {
+          stopPolling();
           popup?.close();
-          if (pollRef.current) clearInterval(pollRef.current);
-          toast.success("Swiggy connected!");
+          setPhase("idle");   // re-armed in case the parent can't switch to live yet
+          toast.success("Swiggy connected");
           onConnected();
-        } else if (s.status === "failed") {
-          popup?.close();
-          if (pollRef.current) clearInterval(pollRef.current);
-          setPhase("failed");
-          toast.error("Swiggy sign-in didn't finish. Try again.");   // s.error is a raw server message
+        } else if (s.status !== "running") {
+          // "failed", or "idle" after a server restart dropped the login: either way it won't finish
+          fail();   // s.error is a raw server message
+        } else if (popup?.closed) {
+          // the user closed the tab: let them reopen it. Keep polling, since a
+          // cross-origin login page can make an open tab look closed.
+          setPhase("idle");
         }
-      } catch {
-        /* transient poll error — keep trying */
+      } catch (e) {
+        if (++misses >= 8) fail(e instanceof Error ? e.message : undefined);   // ~12 s without an answer
       }
     }, 1500);
   };
@@ -99,7 +114,7 @@ export function ConnectSwiggy({ onConnected }: { onConnected: () => void }) {
           animate={{ opacity: 1 }}
           className="text-center text-sm leading-[1.4] text-muted-foreground"
         >
-          Finish logging in on the opened browser tab, then come back here.
+          Log in on the Swiggy tab. It closes by itself when you&apos;re done.
         </motion.p>
       )}
 

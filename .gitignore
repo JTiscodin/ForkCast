@@ -9,7 +9,7 @@ __pycache__/
 *.pyc
 
 # ---- local db ----
-backend/*.db
+backend/*.db*
 
 # ---- node / next ----
 web/node_modules/
@@ -36,6 +36,7 @@ backend/out*.txt
 backend/data/taste/
 backend/.auth_secret
 .swarm/
+.remember/
 
 # app logos are part of the app
 !web/public/brand/*.png
