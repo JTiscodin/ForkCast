@@ -20,6 +20,7 @@ order_executor take an injected client.
 import os
 import time
 import json
+import http.client
 import urllib.request
 import urllib.error
 
@@ -33,10 +34,12 @@ COD_ONLY = True               # only COD supported currently
 class SwiggyMCPError(Exception):
     """MCP transport/tool failure. `expired=True` marks a dead access token
     (HTTP 401 / invalid_token / expired JWT) — the caller should prompt for a
-    re-login rather than retry, since no refresh token is persisted."""
-    def __init__(self, message, expired=False):
+    re-login rather than retry, since no refresh token is persisted.
+    `unknown=True`: the request was sent but no answer came back, so it may have gone through."""
+    def __init__(self, message, expired=False, unknown=False):
         super().__init__(message)
         self.expired = expired
+        self.unknown = unknown
 
 
 def token_expired(token):
@@ -115,11 +118,15 @@ class SwiggyMCPClient:
                 # re-login is the only recovery path.)
                 expired = (e.code == 401 or "invalid_token" in body
                            or "expired" in body.lower())
-                raise SwiggyMCPError(f"HTTP {e.code}: {body}", expired=expired) from e
-            except (TimeoutError, OSError) as e:
+                # a gateway 502/504 on an unrepeatable call: the order may have gone through behind it
+                raise SwiggyMCPError(f"HTTP {e.code}: {body}", expired=expired,
+                                     unknown=not retry and e.code in (502, 504)) from e
+            except (TimeoutError, OSError, http.client.HTTPException) as e:
                 last_err = e
                 if not retry:   # it may have gone through: a resend could order twice
-                    raise SwiggyMCPError(f"no answer from Swiggy ({e}); check the Swiggy app before trying again") from e
+                    # URLError = connect/send failed, so Swiggy never got it; anything later may have been processed
+                    raise SwiggyMCPError(f"no answer from Swiggy ({e}); check the Swiggy app before trying again",
+                                         unknown=not isinstance(e, urllib.error.URLError)) from e
                 continue
         raise SwiggyMCPError(f"request failed after retry: {last_err}")
 
@@ -129,9 +136,9 @@ class SwiggyMCPClient:
         Swiggy reports tool failures in-band as {"success": false, "error": {...}};
         raise those so a failed cart update can't pass as a built cart.
         """
-        result = _unwrap_tool_result(
-            self._rpc("tools/call", {"name": tool, "arguments": arguments},
-                      retry=tool not in ("place_food_order", "checkout")))
+        raw = self._rpc("tools/call", {"name": tool, "arguments": arguments},
+                        retry=tool not in ("place_food_order", "checkout"))
+        result = _unwrap_tool_result(raw)
         # two in-band shapes seen live: {success:false,error:{message}} and
         # {successful:false,statusMessage,errorCodes:[...]}
         if isinstance(result, dict) and (result.get("success") is False
@@ -141,6 +148,11 @@ class SwiggyMCPClient:
                 result.get("statusMessage") or result.get("message") or "failed"
             codes = result.get("errorCodes")
             raise SwiggyMCPError(f"{tool}: {msg}" + (f" {codes}" if codes else ""))
+        # MCP's own failure flag: unwrapping drops it, and a failed update_food_cart would
+        # then pass as built, leaving the previous card's items in the cart to be ordered
+        if isinstance(raw, dict) and raw.get("isError"):
+            text = result.get("text") if isinstance(result, dict) else None
+            raise SwiggyMCPError(f"{tool}: {text or str(result)[:300]}")
         return result
 
     def list_tools(self):

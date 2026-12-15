@@ -19,9 +19,16 @@ def check_day(conn, view):
     def bad(slot, card, rule, detail):
         out.append({"slot": slot, "card_id": card["id"], "rule": rule, "detail": detail})
 
+    from daily import _item_safe, _name_allergen
+    allergies = (view.get("profile") or {}).get("allergies") or []
     for s in view["slots"]:
         slot = s["slot"]
         for c in s["cards"]:
+            for i in c["items"]:   # hard rules first: every item, sides and add-ons included
+                if not _item_safe(i, view["diet"]):
+                    bad(slot, c, "diet", f"{i['name']} is not {view['diet']}")
+                if a := _name_allergen(i["name"], allergies):
+                    bad(slot, c, "allergen", f"{i['name']} contains {a}")
             main = c["items"][0]
             p = prof[main["name"]]
             sides = [i for i in c["items"][1:] if i.get("side")]

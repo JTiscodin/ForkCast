@@ -19,7 +19,7 @@ if not defined PY for /f "delims=" %%i in ('py -3 -c "%PY_CHECK%" 2^>nul') do se
 if not defined PY goto :no_python
 echo Python: %PY%
 
-"%PY%" -c "import fastapi, uvicorn, pywebpush" >nul 2>&1 && goto :backend_packages_ok
+"%PY%" -c "import fastapi, uvicorn, pywebpush, tzdata" >nul 2>&1 && goto :backend_packages_ok
 echo Installing the backend's Python packages into backend\.venv (one-time step)...
 if not exist "%VENV_PY%" "%PY%" -m venv backend\.venv
 "%VENV_PY%" -m pip install -r backend\requirements.txt || goto :backend_install_failed

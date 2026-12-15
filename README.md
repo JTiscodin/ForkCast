@@ -277,7 +277,8 @@ sequenceDiagram
 ```
 
 Subscriptions whose endpoint answers 404 or 410 are deleted. VAPID keys come from
-`VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY`, or are generated once into `backend/.vapid.json`.
+`VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY`, or are generated once into `backend/.vapid.json`
+(set the variables on hosts whose disk is wiped on restart, or each restart breaks existing subscriptions).
 
 ---
 
@@ -381,7 +382,7 @@ a Gemini key the app still runs on keyword rules.
 Food: `get_addresses`, `search_restaurants`, `search_menu`, `get_restaurant_menu`,
 `update_food_cart`, `get_food_cart`, `place_food_order`, `track_food_order`,
 `get_food_orders`. Instamart: `search_products`, `update_cart`, `get_cart`, `checkout`,
-`get_orders`. Menus are cached for the day, `Retry-After` is honoured on HTTP 429, and
+`get_orders`. Menus are cached for 30 minutes (`CATALOG_TTL_S`), `Retry-After` is honoured on HTTP 429, and
 errors Swiggy returns inside a successful response are raised, not ignored.
 
 ---
@@ -461,7 +462,9 @@ Chosen hosting ([`docs/DEPLOY-HF.md`](docs/DEPLOY-HF.md)):
 - **Keep-alive:** UptimeRobot calls `GET /ping` every 5 minutes so the Space doesn't sleep.
 
 Alternatives: [`docs/DEPLOY.md`](docs/DEPLOY.md) (Oracle Cloud VM, systemd + Caddy from
-`deploy/`) and [`docs/DEPLOY-GCP.md`](docs/DEPLOY-GCP.md) (Google Cloud).
+`deploy/`), [`docs/DEPLOY-GCP.md`](docs/DEPLOY-GCP.md) (Google Cloud), and `render.yaml`
+(Render free plan, same Docker image; its disk is also wiped on every restart, so set
+`HF_TOKEN` there too).
 
 ## Configuration
 
@@ -470,19 +473,23 @@ Settings live in `backend/.env` (never committed; see `backend/.env.example`).
 | Variable | Purpose |
 |---|---|
 | `GEMINI_API_KEY` | Dish classification, diet-plan reading and chat. Optional. |
-| `SWIGGY_MODE` | `mcp` for live Swiggy, `mock` for the demo catalogue. |
+| `SWIGGY_MODE` | `mcp` for live Swiggy; anything else (default `mock`) runs the demo catalogue. |
 | `SWIGGY_MCP_TOKEN` / `SWIGGY_REFRESH_TOKEN` / `SWIGGY_CLIENT_ID` | Written by **Connect Swiggy** (OAuth 2.1 + PKCE). |
 | `SWIGGY_ADDRESS_ID` | Optional: pin a saved Swiggy address. |
 | `FORKCAST_SECRET` | Signs user tokens. If unset, a random secret is generated into `backend/.auth_secret`. |
 | `FORKCAST_ORIGINS` | Comma-separated web origins allowed to call the API (default `http://localhost:6001,http://localhost:3000`). |
 | `FORKCAST_ALLOW_LIVE` | `1` lets visitors from the internet switch on Live ordering. Leave unset while the server holds one shared Swiggy login. |
 | `DAILY_NIGHTLY_HOUR` | Hour the nightly job runs (default 2). |
+| `DAILY_SCHEDULER` | `0` turns off the nightly job and the reminder loop (the tests do this). Default `1`. |
+| `CATALOG_TTL_S` | Seconds a live catalogue or restaurant menu is reused before a refetch (default 1800). |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push keys. If unset, generated once into `backend/.vapid.json`. |
 | `HF_TOKEN` / `HF_BACKUP_REPO` | Turn on SQLite backup to a private Hugging Face dataset. Both are needed. |
 | `HF_BACKUP_MINUTES` | Backup interval (default 15). |
-| `TZ` | Time zone for reminders (default `Asia/Kolkata`). |
+| `TZ` | Time zone for "today", the nightly hour and reminders. Set it in the process environment, not `.env` (read too late): the Dockerfile and `deploy/forkcast.service` set `Asia/Kolkata`. Unset, reminders still use `Asia/Kolkata` but the rest follows the machine's clock. |
 | `GEMINI_MODEL` | Override the Gemini model. |
 | `GEMINI_SEARCH_MODELS` | Models tried, in order, for Google-grounded place lookups in chat (default `gemini-2.5-flash,gemini-3.5-flash-lite`: grounding has its own quota per model). |
+| `PORT` | (Docker image) Port uvicorn listens on (default 7860; Render sets it). |
+| `SWIGGY_MCP_URL`, `SWIGGY_IM_MCP_URL`, `SEARCH_WORKERS`, `SEARCH_PAGES`, `DESCRIPTION_ENRICH`, `DESCRIPTION_MAX_RESTAURANTS`, `DESCRIPTION_PAGES`, `COURSE_LLM_FALLBACK` | Swiggy endpoints and catalogue-fetch tuning (`swiggy_mcp.py`, `instamart.py`, `catalog_fetcher.py`); the defaults are what the app is tested with. |
 | `NEXT_PUBLIC_API_URL` | (web) Backend URL the website calls. |
 
 ## API routes
@@ -493,12 +500,13 @@ ownership check on any card, plan or slot (middleware in `backend/auth.py`).
 
 | Method | Path | Auth |
 |---|---|---|
-| GET | `/ping` | public |
+| GET | `/ping`, `/docs`, `/openapi.json` | public |
 | POST | `/user` | public |
 | GET | `/mode` | public |
 | POST / GET | `/auth/swiggy/start`, `/auth/swiggy/status` | public |
 | POST | `/auth/swiggy/logout` | loopback |
 | GET | `/mcp/addresses`, `/mcp/tools`, `/im/search` | public |
+| POST | `/address` (changes the server's address only from loopback) | user |
 | GET | `/push/vapid-public-key` | public |
 | GET | `/daily/quiz` | public |
 | POST | `/daily/nightly` | loopback |
@@ -517,7 +525,7 @@ ownership check on any card, plan or slot (middleware in `backend/auth.py`).
 | DELETE | `/daily/{user}` | user |
 
 Routes from the earlier budget-plan flow (`/plan`, `/slot/...`, `/wallet/...`, `/chat`,
-`/intake`, `/appetite`, `/address`) are still in `backend/app.py` and need a token.
+`/intake`, `/appetite`) are still in `backend/app.py` and need a token.
 
 ## Data model
 
@@ -539,7 +547,7 @@ SQLite; schema in `backend/db.py`.
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q      # 289+ tests
+cd backend && python -m pytest -q      # 293+ tests
 cd web && npx tsc --noEmit -p .        # type check
 ```
 
@@ -565,7 +573,8 @@ against a fake Swiggy, reminders, and access control.
 | `backend/` | FastAPI app, planner, Swiggy clients, tests |
 | `backend/data/indb.csv` | Indian Nutrient Databank recipes used for nutrition |
 | `web/` | Next.js app: Today, You, setup and chat |
-| `deploy/` | systemd unit and Caddy config for the server |
+| `deploy/` | Docker image for the Hugging Face Space and Render (`hf-space/`); systemd unit, Caddy config and Google Cloud setup script for a VM |
+| `render.yaml` | Render Blueprint for the API |
 | `docs/SPEC-daily-personalization.md` | Product spec for the daily recommender |
 | `docs/PRODUCTION-APPLICATION.md` | Answers for Swiggy's production access form |
 | `docs/DEPLOY-HF.md` | Chosen hosting: Hugging Face Space + Vercel + UptimeRobot |

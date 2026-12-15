@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run ON the Google Cloud VM (Debian 12) as root. It clones nothing: put the repo at
 # /opt/forkcast first, then run (see docs/DEPLOY-GCP.md):
-#   sudo git clone https://github.com/JTiscodin/Swiggy-Builder.git /opt/forkcast
+#   sudo git clone https://github.com/JTiscodin/ForkCast.git /opt/forkcast
 #   sudo bash /opt/forkcast/deploy/gcp-setup.sh forkcast-api.duckdns.org
 # Safe to run again (after a git pull, or to change the hostname).
 set -euo pipefail

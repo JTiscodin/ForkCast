@@ -24,21 +24,32 @@ class ApiError extends Error {
   }
 }
 
+/** Status 0: the request never got an answer (server down, offline, CORS, or timed out). */
+export const OFFLINE = "Can't reach the Forkcast server. Check your connection and try again.";
+
 async function req<T>(
   path: string,
-  opts: { method?: string; body?: unknown } = {}
+  // slow: routes that build menus or call Swiggy/an LLM and can legitimately take minutes
+  opts: { method?: string; body?: unknown; slow?: boolean } = {}
 ): Promise<T> {
-  const res = await fetch(BASE + path, {
-    method: opts.method ?? "GET",
-    headers: {
-      "Content-Type": "application/json",
-      ...(loadSession().token ? { Authorization: `Bearer ${loadSession().token}` } : {}),
-    },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    cache: "no-store",
-  });
+  let res: Response;
+  try {
+    res = await fetch(BASE + path, {
+      method: opts.method ?? "GET",
+      headers: {
+        "Content-Type": "application/json",
+        ...(loadSession().token ? { Authorization: `Bearer ${loadSession().token}` } : {}),
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      cache: "no-store",
+      // generous: a sleeping free-tier backend can take about a minute to wake up
+      signal: AbortSignal.timeout(opts.slow ? 180_000 : 90_000),
+    });
+  } catch {
+    throw new ApiError(0, OFFLINE);   // fetch only throws when no response arrived
+  }
   if (!res.ok) {
-    let detail = res.statusText;
+    let detail = res.status === 429 ? "Too many requests. Wait a moment and try again." : res.statusText;
     try {
       const j = await res.json();
       // FastAPI 422 detail is a list of {loc, msg}; flatten it so toasts stay readable
@@ -46,10 +57,13 @@ async function req<T>(
         ? j.detail.map((d: { loc?: unknown[]; msg?: string }) => `${d.loc?.slice(-1)[0] ?? ""}: ${d.msg}`).join("; ")
         : (j.detail ?? detail);
     } catch {
-      /* ignore */
+      /* not JSON: keep the status text */
     }
-    if (res.status === 403 && /sign in again/i.test(detail)) {
-      // our session token is missing or no longer valid: start onboarding fresh
+    // HTTP/2 has no status text, so a bare 502 would otherwise toast an empty message
+    if (typeof detail !== "string" || !detail) detail = `The Forkcast server had a problem (${res.status}). Try again.`;
+    // our session token is no longer valid: start onboarding fresh. Only when one was
+    // stored, so a call made without a session can't reload the page over and over.
+    if (res.status === 403 && /sign in again/i.test(detail) && loadSession().token) {
       clearSession();
       if (typeof window !== "undefined") window.location.reload();
     }
@@ -58,7 +72,12 @@ async function req<T>(
   // sliding session: the backend sends a renewed token with every signed-in response
   const fresh = res.headers.get("X-Forkcast-Token");
   if (fresh) saveSession({ token: fresh });
-  return res.json() as Promise<T>;
+  const text = await res.text().catch(() => "");   // 204 / empty body is not a JSON error
+  try {
+    return (text ? JSON.parse(text) : undefined) as T;
+  } catch {
+    throw new ApiError(res.status, "The Forkcast server sent an unreadable reply. Try again.");
+  }
 }
 
 export const api = {
@@ -108,9 +127,10 @@ export const api = {
     req<{ profile: DailyProfile; history_items: number }>(`/daily/${user_id}/profile`, {
       method: "POST",
       body,
+      slow: true,
     }),
   quiz: (diet: string) => req<{ dishes: string[] }>(`/daily/quiz?diet=${diet}`),
-  today: (user_id: number) => req<TodayView>(`/daily/${user_id}/today`),
+  today: (user_id: number) => req<TodayView>(`/daily/${user_id}/today`, { slow: true }),
   vapidKey: () => req<{ key: string }>("/push/vapid-public-key"),
   pushSubscribe: (user_id: number, sub: PushSubscriptionJSON) =>
     req<{ status: string }>(`/daily/${user_id}/push`, { method: "POST", body: sub }),
@@ -121,21 +141,22 @@ export const api = {
   regenerate: (user_id: number, slot?: string) =>
     req<{ ok: boolean }>(`/daily/${user_id}/regenerate${slot ? `?slot=${slot}` : ""}`, {
       method: "POST",
+      slow: true,
     }),
   readDietPlan: (user_id: number, mime: string, data: string) =>
-    req<{ proposal: DietPlanProposal }>(`/daily/${user_id}/diet-plan`, { method: "POST", body: { mime, data } }),
+    req<{ proposal: DietPlanProposal }>(`/daily/${user_id}/diet-plan`, { method: "POST", body: { mime, data }, slow: true }),
   applyDietPlan: (user_id: number, proposal: DietPlanProposal) =>
-    req<{ profile: DailyProfile }>(`/daily/${user_id}/diet-plan/apply`, { method: "POST", body: { proposal } }),
+    req<{ profile: DailyProfile }>(`/daily/${user_id}/diet-plan/apply`, { method: "POST", body: { proposal }, slow: true }),
   deleteAccount: (user_id: number) => req<{ deleted: number }>(`/daily/${user_id}`, { method: "DELETE" }),
   cardOptions: (user_id: number, card_id: number) =>
-    req<{ sides: (CardItem & { group?: string })[]; addons: CardItem[] }>(`/daily/${user_id}/card/${card_id}/options`),
+    req<{ sides: (CardItem & { group?: string })[]; addons: CardItem[] }>(`/daily/${user_id}/card/${card_id}/options`, { slow: true }),
   editCard: (user_id: number, card_id: number, body: { sides: { id: string; quantity: number }[]; addons: { id: string; quantity: number }[] }) =>
-    req<MenuCard>(`/daily/${user_id}/card/${card_id}/edit`, { method: "POST", body }),
+    req<MenuCard>(`/daily/${user_id}/card/${card_id}/edit`, { method: "POST", body, slow: true }),
   orderCard: (user_id: number, card_id: number, preview = false, address_id?: string) => {
     const q = new URLSearchParams();
     if (preview) q.set("preview", "true");
     if (address_id) q.set("address_id", address_id);
-    return req<OrderOutcome>(`/daily/${user_id}/order/${card_id}${q.size ? `?${q}` : ""}`, { method: "POST" });
+    return req<OrderOutcome>(`/daily/${user_id}/order/${card_id}${q.size ? `?${q}` : ""}`, { method: "POST", slow: true });
   },
   feedback: (user_id: number, card_id: number, type: string, value?: number) =>
     req<{ ok: boolean }>(`/daily/${user_id}/feedback`, {
@@ -158,7 +179,7 @@ export const api = {
       body,
     }),
   agent: (user_id: number, message: string) =>
-    req<ChatAnswer>(`/daily/${user_id}/agent`, { method: "POST", body: { message } }),
+    req<ChatAnswer>(`/daily/${user_id}/agent`, { method: "POST", body: { message }, slow: true }),
 };
 
 export { ApiError };

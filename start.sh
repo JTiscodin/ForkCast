@@ -19,7 +19,7 @@ if [ -z "$PY" ]; then
   echo "Forkcast needs Python 3.11 or newer: https://www.python.org/downloads/"
   exit 1
 fi
-if ! "$PY" -c 'import fastapi, uvicorn, pywebpush' 2>/dev/null; then
+if ! "$PY" -c 'import fastapi, uvicorn, pywebpush, tzdata' 2>/dev/null; then
   echo "Installing the backend's Python packages into backend/.venv (one-time step)..."
   [ -d backend/.venv ] || "$PY" -m venv backend/.venv
   PY="$ROOT/backend/.venv/bin/python"

@@ -1,0 +1,10 @@
+# Docker reads this from the build-context root: the repo root (Render, local builds) or the
+# Hugging Face Space repo root (copy it there, docs/DEPLOY-HF.md). Only backend/ goes into
+# the image, never its secrets (.env, .auth_secret, .vapid.json) or local data.
+*
+!backend/
+backend/.*
+backend/*.db*
+backend/data/taste/
+backend/out*.txt
+**/__pycache__

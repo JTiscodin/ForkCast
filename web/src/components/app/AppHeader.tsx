@@ -46,9 +46,10 @@ export function AppHeader({
       <div className="flex min-w-0 items-center gap-3">
         <LogoMark className="size-9 shrink-0" />
         <div className="min-w-0 leading-tight">
-          <h1 className="truncate font-heading text-lg font-extrabold tracking-[-0.02em] text-foreground">
+          {/* not a heading: each view below has the page's one h1 */}
+          <p className="truncate font-heading text-lg font-extrabold tracking-[-0.02em] text-foreground">
             Forkcast
-          </h1>
+          </p>
           {/* Tagline is a fixed-width string; hide it below md so the header
               never outgrows a phone viewport (the status pill must survive). */}
           <p className="hidden text-sm leading-[1.4] text-muted-foreground md:block">

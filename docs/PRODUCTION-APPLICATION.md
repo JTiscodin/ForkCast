@@ -42,8 +42,8 @@ Browser (Next.js 16)  ──HTTPS──>  Forkcast API (FastAPI, Python)
   `get_restaurant_menu`, `update_food_cart`, `get_food_cart`, `place_food_order`,
   `track_food_order`, `get_food_orders`. Instamart: `search_products`,
   `update_cart`, `get_cart`, `checkout`, `get_orders`.
-- Catalogue calls run once per user per night (plus on-demand regenerate);
-  results are cached for the day. On HTTP 429 the client honours `Retry-After`
+- Catalogue calls run in the nightly build (plus on-demand regenerate);
+  live menus are cached for 30 minutes. On HTTP 429 the client honours `Retry-After`
   and retries once. In-band errors (`success:false`, `errorCodes`) are raised,
   never swallowed.
 - Nothing is ordered without an explicit user tap; live mode needs a second
@@ -52,7 +52,9 @@ Browser (Next.js 16)  ──HTTPS──>  Forkcast API (FastAPI, Python)
 ## 4. Redirect URIs
 - Development: `http://localhost:8765/callback`
 - Production: `https://forkcast-api.onrender.com/auth/swiggy/callback`
-  (the API on Render; the website is https://forkcast-tau-two.vercel.app)
+  (the API on Render; the website is https://forkcast-tau-two.vercel.app).
+  **TODO:** the backend does not serve `/auth/swiggy/callback` yet; today's login catches the
+  redirect on `http://localhost:8765/callback` only.
 
 ## 5. Static egress IPs
 Not on Swiggy's current application form. The API runs on Render (Singapore region), whose
@@ -117,7 +119,7 @@ there is no polling and no background scraping.
 |---|---|
 | Don't hide Swiggy's brand | "Powered by Swiggy / Instamart" with official logos on every card, order summary and confirmation |
 | Don't misrepresent prices or availability | Card prices are Swiggy's; the amount to pay comes from the live cart before ordering; nutrition is labelled as an estimate |
-| No data beyond the APIs | Only documented MCP tools; menus cached for one day; no scraping |
+| No data beyond the APIs | Only documented MCP tools; menus cached for 30 minutes; no scraping |
 | No manipulating order flows or dark patterns | The user taps twice to order; the assistant has no ordering tool; no timers or pre-selected orders |
 | Don't bypass rate limits | One retry after `Retry-After`, otherwise the error is shown |
 | User data | Stored data is listed in section 7; users can delete it all in the app |

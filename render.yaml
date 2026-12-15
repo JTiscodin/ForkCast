@@ -1,5 +1,11 @@
 # Render Blueprint: the Forkcast API on Render's free plan (website stays on Vercel).
 # Secrets marked sync: false are typed into the Render dashboard, never committed.
+# The free plan's disk is wiped on every deploy, restart and spin-down: without HF_TOKEN
+# the SQLite DB (users, plans, feedback) starts empty each time, and without the VAPID
+# keys every restart makes new ones, so existing reminder subscriptions stop working.
+# A free service also sleeps after 15 idle minutes, stopping the nightly job and
+# reminders: point an uptime monitor at /ping every 5 minutes (docs/DEPLOY-HF.md, step 6).
+# TZ=Asia/Kolkata comes from the Dockerfile.
 services:
   - type: web
     name: forkcast-api
@@ -11,9 +17,7 @@ services:
     healthCheckPath: /ping
     envVars:
       - key: SWIGGY_MODE
-        value: live
-      - key: TZ
-        value: Asia/Kolkata
+        value: mcp
       - key: HF_BACKUP_REPO
         value: vardanagarwal11/forkcast-backup
       - key: FORKCAST_SECRET
@@ -29,4 +33,10 @@ services:
       - key: SWIGGY_REFRESH_TOKEN
         sync: false
       - key: HF_TOKEN
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
         sync: false

@@ -50,13 +50,13 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { focusRing, mealStyle } from "@/lib/design";
-import { fadeUp } from "@/lib/motion";
+import { fadeUp, prefersReducedMotion } from "@/lib/motion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ThinkingOrb } from "thinking-orbs";
 import { LottiePlayer } from "@/components/ui/LottiePlayer";
-import { msUntil, pushOn, remindersOn } from "@/lib/reminders";
+import { enablePush, msUntil, pushOn, remindersOn } from "@/lib/reminders";
 import Image from "next/image";
 import { TastePanel } from "./TastePanel";
 import { CustomiseCard } from "./CustomiseCard";
@@ -287,7 +287,7 @@ function MealCard({
   addressLabel: string;
   userId: number;
   onOrder: (c: MenuCard, addressId?: string) => Promise<void>;
-  onFeedback: (c: MenuCard, type: string) => void;
+  onFeedback: (c: MenuCard, type: string) => Promise<void>;
   onChanged: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -304,6 +304,21 @@ function MealCard({
         .then((r) => setAddrs(r.addresses))
         .catch(() => {});
   }, [confirming, addrs.length]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const orderRef = useRef<HTMLButtonElement>(null);
+  const moved = useRef(false); // not on mount: every card renders an order button
+  // the order button and its panel replace each other: move focus with them so it isn't dropped on the page
+  useEffect(() => {
+    if (confirming) {
+      moved.current = true;
+      // chat's "Review order" opens a card that may be off screen
+      panelRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+      panelRef.current?.querySelector("button")?.focus({ preventScroll: true });
+    } else if (moved.current) orderRef.current?.focus();
+  }, [confirming]);
   const main = card.items[0];
   const grocery = main.source === "instamart";
   const sides = grocery ? [] : card.items.slice(1).filter((i) => !i.addon);
@@ -330,6 +345,7 @@ function MealCard({
   const canOrder = !placed && !(picked && dryRun);
   return (
     <article
+      id={`card-${card.id}`}
       data-reveal
       className={cn(
         "group/meal flex h-full flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-soft transition-shadow hover:shadow-layered",
@@ -426,7 +442,8 @@ function MealCard({
           </ul>
         )}
 
-        {!grocery && !picked && !placed && (
+        {/* not while ordering: the order would use the edited card, not the price just confirmed */}
+        {!grocery && !picked && !placed && !confirming && (
           <CustomiseCard userId={userId} card={card} onSaved={onChanged} />
         )}
         {why && !why.startsWith("We'll ask") && (
@@ -502,7 +519,7 @@ function MealCard({
           </dl>
           <div>
             {confirming ? (
-              <div className="flex flex-col gap-2">
+              <div ref={panelRef} className="flex flex-col gap-2">
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -511,14 +528,19 @@ function MealCard({
                       setBusy(true);
                       if (!dryRun && !summary) {
                         try {
-                          setSummary(
-                            await api.orderCard(
-                              userId,
-                              card.id,
-                              true,
-                              addrId || undefined
-                            )
+                          const r = await api.orderCard(
+                            userId,
+                            card.id,
+                            true,
+                            addrId || undefined
                           );
+                          // nothing orderable: don't offer "Place order · ₹0"
+                          const bad = r.orders.find((o) => o.status === "failed");
+                          if (bad && r.orders.every((o) => o.status === "failed"))
+                            toast.error(
+                              `Swiggy can't take this order: ${bad.error ?? "try another pick"}`
+                            );
+                          else setSummary(r);
                         } catch (e) {
                           toast.error(
                             e instanceof Error
@@ -660,7 +682,7 @@ function MealCard({
                     <span className="flex items-center gap-1.5">
                       <CheckCircle2 className="size-4" aria-hidden />
                       {slotOrder?.status === "unknown"
-                        ? "Sent: check the Swiggy app"
+                        ? "Sent to Swiggy: check the Swiggy app to see if it went through"
                         : placed
                         ? "Ordered"
                         : "In your Swiggy cart"}
@@ -669,7 +691,7 @@ function MealCard({
                       <a
                         href={grocery ? CHECKOUT.instamart : CHECKOUT.food}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className={cn(
                           focusRing,
                           "inline-flex items-center gap-0.5 rounded text-xs font-extrabold underline-offset-2 hover:underline"
@@ -684,24 +706,36 @@ function MealCard({
                 )}
                 {placed && !picked && (
                   <p className="rounded-xl bg-muted px-3 py-2 text-center text-xs font-semibold text-muted-foreground">
-                    You ordered another pick for this meal
+                    {slotOrder?.status === "unknown"
+                      ? "Another pick for this meal was sent to Swiggy"
+                      : "You ordered another pick for this meal"}
                   </p>
                 )}
                 {canOrder && (
                   <button
+                    ref={orderRef}
                     type="button"
+                    data-order // chat's "Review order" starts the order here
+                    disabled={busy}
                     onClick={() => setConfirming(true)}
                     className={cn(
                       focusRing,
-                      "flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold transition active:scale-[0.98]",
+                      "flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold transition active:scale-[0.98] disabled:opacity-60",
                       // another card already fills the cart: switching is the quieter choice
                       slotOrder && dryRun
                         ? "border border-brand-500 text-brand-600 hover:bg-brand-500/10 dark:text-brand-400"
                         : "bg-brand-500 text-white hover:bg-brand-600"
                     )}
                   >
-                    <ShoppingBag className="size-4" aria-hidden />
-                    {!dryRun
+                    {busy ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <ShoppingBag className="size-4" aria-hidden />
+                    )}
+                    {/* outside the order panel, busy means a feedback tap is saving (a swap can take a minute) */}
+                    {busy
+                      ? "Saving…"
+                      : !dryRun
                       ? "Order now"
                       : slotOrder
                       ? "Swap into cart"
@@ -751,10 +785,15 @@ function MealCard({
                         type="button"
                         aria-label={label}
                         title={label}
-                        onClick={() => onFeedback(card, t)}
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          await onFeedback(card, t);
+                          setBusy(false);
+                        }}
                         className={cn(
                           focusRing,
-                          "rounded-lg p-1.5 text-muted-foreground transition active:scale-90",
+                          "inline-flex size-11 items-center justify-center rounded-lg text-muted-foreground transition active:scale-90 disabled:opacity-40",
                           hover
                         )}
                       >
@@ -781,6 +820,8 @@ function RateMeal({
   onRate: (cardId: number, stars: number) => Promise<boolean>;
 }) {
   const cardId = slot.ordered!.card_id;
+  // a cart is checked out on Swiggy by the user, and "unknown" may not have gone through: ask, don't assume
+  const sure = slot.ordered!.status === "placed";
   const storeKey = `rated:${cardId}`;
   const [done, setDone] = useState(() => {
     try {
@@ -790,11 +831,21 @@ function RateMeal({
     }
   });
   if (done) return null;
+  const finish = () => {
+    setDone(true);
+    try {
+      localStorage.setItem(storeKey, "1");
+    } catch {
+      /* rating still sent; only the reminder may reappear */
+    }
+  };
   const name =
     slot.cards.find((c) => c.id === cardId)?.items[0].name ?? "your meal";
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-card p-3 text-sm shadow-soft">
-      <span className="font-bold">How was {name}?</span>
+      <span className="font-bold">
+        {sure ? `How was ${name}?` : `Did you get ${name}? How was it?`}
+      </span>
       <span className="flex" role="group" aria-label="Rate this meal">
         {[1, 2, 3, 4, 5].map((n) => (
           <button
@@ -802,13 +853,7 @@ function RateMeal({
             type="button"
             aria-label={`${n} star${n > 1 ? "s" : ""}`}
             onClick={async () => {
-              if (!(await onRate(cardId, n))) return; // failed: keep asking
-              setDone(true);
-              try {
-                localStorage.setItem(storeKey, "1");
-              } catch {
-                /* rating still sent; only the reminder may reappear */
-              }
+              if (await onRate(cardId, n)) finish(); // failed: keep asking
             }}
             className={cn(
               focusRing,
@@ -819,6 +864,18 @@ function RateMeal({
           </button>
         ))}
       </span>
+      {!sure && (
+        <button
+          type="button"
+          onClick={finish}
+          className={cn(
+            focusRing,
+            "rounded-lg px-2 py-1 text-xs font-bold text-muted-foreground hover:text-foreground"
+          )}
+        >
+          Didn&apos;t get it
+        </button>
+      )}
     </div>
   );
 }
@@ -828,9 +885,16 @@ function Nudge({
   onLog,
 }: {
   slot: DailySlot;
-  onLog: (kind: string, text?: string) => void;
+  onLog: (kind: string, text?: string) => Promise<void>;
 }) {
   const [text, setText] = useState("");
+  // the nudge stays up until today reloads: a second tap would log the meal twice
+  const [busy, setBusy] = useState(false);
+  const log = async (kind: string, t?: string) => {
+    setBusy(true);
+    await onLog(kind, t);
+    setBusy(false);
+  };
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-card p-3 text-sm shadow-soft">
       <span className="font-bold">
@@ -846,14 +910,15 @@ function Nudge({
       <Button
         size="sm"
         variant="outline"
-        onClick={() => onLog("elsewhere", text)}
+        disabled={busy}
+        onClick={() => log("elsewhere", text)}
       >
         Ordered elsewhere
       </Button>
-      <Button size="sm" variant="outline" onClick={() => onLog("home", text)}>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => log("home", text)}>
         Ate at home
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => onLog("skipped")}>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => log("skipped")}>
         Skipped
       </Button>
     </div>
@@ -922,7 +987,9 @@ export function TodayView({
             window.focus();
             document
               .getElementById(`slot-${s.slot}`)
-              ?.scrollIntoView({ behavior: "smooth" });
+              ?.scrollIntoView({
+                behavior: prefersReducedMotion() ? "auto" : "smooth",
+              });
             n.close();
           };
         }, ms);
@@ -964,8 +1031,26 @@ export function TodayView({
     load();
   }, [load]);
 
+  // a reminder opens /#slot-<meal>; the browser's own jump to it ran before the meals were on the page
+  const jumped = useRef(false);
   useEffect(() => {
-    chatEnd.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (!data || jumped.current) return;
+    jumped.current = true;
+    document.getElementById(window.location.hash.slice(1))?.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
+  }, [data]);
+
+  // the server's push key can change (a reset disk makes a new one): renew this browser's subscription each visit
+  useEffect(() => {
+    if (remindersOn() && pushOn()) enablePush(userId).catch(() => {});
+  }, [userId]);
+
+  useEffect(() => {
+    chatEnd.current?.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "nearest",
+    });
   }, [chat, thinking, plan]);
 
   useEffect(() => {
@@ -986,16 +1071,41 @@ export function TodayView({
     try {
       const r = await api.orderCard(userId, card.id, false, addressId);
       const failed = r.orders.filter((o) => o.status === "failed");
+      // show the new cart/order on the cards now: the card's busy state ends when this returns,
+      // and waiting for load() left every card of the meal on "Add to cart" in between.
+      // today() reports the meal's newest non-failed record, which is the last one here.
+      const ok = r.orders.findLast((o) => o.status !== "failed");
+      if (ok)
+        setData(
+          (d) =>
+            d && {
+              ...d,
+              slots: d.slots.map((s) =>
+                s.cards.some((c) => c.id === card.id)
+                  ? {
+                      ...s,
+                      ordered: {
+                        card_id: card.id,
+                        status: ok.status,
+                        platform: ok.platform,
+                      },
+                    }
+                  : s
+              ),
+            }
+        );
       for (const o of failed) {
         toast.error(
-          `${
-            o.platform === "food" ? "Restaurant" : "Instamart"
-          } order failed: ${o.error ?? ""}`,
+          `${o.platform === "food" ? "Restaurant" : "Instamart"}: ${
+            r.mode === "dry_run"
+              ? "couldn't add to your Swiggy cart"
+              : "order not placed"
+          }. ${o.error ?? ""}`,
           {
             action: o.fallback_url
               ? {
                   label: "Open Swiggy",
-                  onClick: () => window.open(o.fallback_url!, "_blank"),
+                  onClick: () => window.open(o.fallback_url!, "_blank", "noopener"),
                 }
               : undefined,
           }
@@ -1004,7 +1114,7 @@ export function TodayView({
       // a timeout after sending: it may have gone through, so no "placed" bar and no retry button
       if (r.orders.some((o) => o.status === "unknown"))
         toast.warning(
-          "Swiggy didn't confirm this order. Check the Swiggy app before ordering again."
+          "Sent to Swiggy: check the Swiggy app to see if it went through"
         );
       else if (failed.length < r.orders.length)
         setCartBar({ title: card.items[0].name, outcome: r });
@@ -1038,7 +1148,7 @@ export function TodayView({
             }
           : undefined
       );
-      load();
+      await load(); // the card stays busy until its replacement is on screen
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Couldn't save");
     }
@@ -1066,7 +1176,7 @@ export function TodayView({
     try {
       await api.logMeal(userId, slot, kind, text);
       toast.success("Logged");
-      load();
+      await load();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Couldn't log that");
     }
@@ -1094,6 +1204,21 @@ export function TodayView({
     } finally {
       setThinking(false);
     }
+  }
+
+  // Chat's "Review order": the card's own order button takes over (preview or Add to cart, then the user's tap)
+  function reviewOrder(id: number) {
+    const card = document.getElementById(`card-${id}`);
+    const start = card?.querySelector<HTMLButtonElement>("[data-order]:not(:disabled)");
+    setChatOpen(false);
+    // already ordered or in the cart: just show it, its status says so
+    if (!start)
+      return card?.scrollIntoView({
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+        block: "center",
+      });
+    openedFrom.current = null; // focus goes to the card's order panel, not back to the chat's opener
+    start.click(); // opens the confirm step; nothing is ordered from chat
   }
 
   // Diet plan upload: read it, show what was understood in chat, change nothing until confirmed
@@ -1544,7 +1669,9 @@ export function TodayView({
               ).value.trim();
               setChatOpen(true);
               if (v) {
-                send(v);
+                // a reply is still coming: keep the text in the chat box instead of dropping it
+                if (thinking) setMsg(v);
+                else send(v);
                 e.currentTarget.reset();
               }
             }}
@@ -1641,6 +1768,8 @@ export function TodayView({
                       : s.ordered
                       ? s.ordered.status === "dry_run"
                         ? "In your cart"
+                        : s.ordered.status === "unknown"
+                        ? "Sent to Swiggy"
                         : "Ordered"
                       : `${s.window[0]}–${s.window[1]}`}
                   </span>
@@ -1705,7 +1834,7 @@ export function TodayView({
                 onClick={() => setDue(null)}
                 className={cn(
                   focusRing,
-                  "rounded-full p-1.5 text-muted-foreground hover:bg-muted"
+                  "rounded-full p-3 text-muted-foreground hover:bg-muted"
                 )}
               >
                 <X className="size-4" aria-hidden />
@@ -1736,7 +1865,7 @@ export function TodayView({
                 <span className="ml-auto inline-flex items-center gap-1 text-sm font-bold text-rating">
                   <CheckCircle2 className="size-4" aria-hidden />
                   {s.ordered.status === "unknown"
-                    ? "Sent to Swiggy: check the app"
+                    ? "Sent to Swiggy: check the Swiggy app to see if it went through"
                     : s.ordered.status === "placed"
                     ? "Ordered"
                     : "In your Swiggy cart"}
@@ -1763,7 +1892,8 @@ export function TodayView({
               <div className="grid gap-x-5 gap-y-7 sm:grid-cols-2 xl:grid-cols-4">
                 {s.cards.map((c) => (
                   <MealCard
-                    key={c.id}
+                    // a mode switch resets an open order panel: a live price summary must not survive into cart-only
+                    key={`${c.id}-${live}`}
                     card={c}
                     slotOrder={s.ordered}
                     dryRun={!live}
@@ -1932,7 +2062,7 @@ export function TodayView({
               <a
                 href="https://doi.org/10.1016/j.cdnut.2024.103790"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="underline"
               >
                 Indian Nutrient Databank
@@ -1996,14 +2126,31 @@ export function TodayView({
               role="dialog"
               aria-modal="true"
               aria-label="Chat with Forkcast"
+              // focusable so a click on text inside keeps focus (and Esc) in the dialog
+              tabIndex={-1}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setChatOpen(false);
+                if (e.key !== "Tab") return;
+                // keep Tab inside the dialog: the page behind it is covered
+                const f = e.currentTarget.querySelectorAll<HTMLElement>(
+                  "a[href], button:not([disabled]), input:not([disabled]), iframe"
+                );
+                const first = f[0];
+                const last = f[f.length - 1];
+                const at = document.activeElement;
+                if (e.shiftKey && (at === first || at === e.currentTarget)) {
+                  e.preventDefault();
+                  last?.focus();
+                } else if (!e.shiftKey && at === last) {
+                  e.preventDefault();
+                  first?.focus();
+                }
               }}
               initial={{ x: "100%" }}
               animate={{ x: 0 }}
               exit={{ x: "100%" }}
               transition={{ type: "spring", stiffness: 380, damping: 38 }}
-              className="fixed inset-y-0 right-0 z-[60] flex w-full max-w-md flex-col gap-3 border-l border-border bg-card p-4 shadow-layered"
+              className="fixed inset-y-0 right-0 z-[60] flex w-full max-w-md flex-col gap-3 border-l border-border bg-card p-4 shadow-layered outline-none"
             >
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-heading text-lg font-extrabold">
@@ -2020,9 +2167,9 @@ export function TodayView({
                   type="button"
                   aria-label="Close chat"
                   onClick={() => setChatOpen(false)}
-                  className={cn(focusRing, "rounded-full p-2 hover:bg-muted")}
+                  className={cn(focusRing, "rounded-full p-3 hover:bg-muted")}
                 >
-                  <X className="size-5" />
+                  <X className="size-5" aria-hidden />
                 </button>
               </div>
               <p className="text-xs text-muted-foreground">
@@ -2087,7 +2234,7 @@ export function TodayView({
                         )}
                         <p
                           className={cn(
-                            "w-fit rounded-2xl px-3 py-2 leading-snug",
+                            "w-fit whitespace-pre-line rounded-2xl px-3 py-2 leading-snug [overflow-wrap:anywhere]",
                             c.role === "you"
                               ? "rounded-br-sm bg-brand-500 text-white"
                               : "rounded-bl-sm bg-muted"
@@ -2096,6 +2243,22 @@ export function TodayView({
                           {c.text}
                         </p>
                       </div>
+                      {/* only once the card is on today's list (load() runs after each reply) */}
+                      {data.slots.some((s) =>
+                        s.cards.some((x) => x.id === c.order_card_id)
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => reviewOrder(c.order_card_id!)}
+                          className={cn(
+                            focusRing,
+                            "inline-flex w-fit items-center gap-1.5 rounded-lg bg-brand-500 px-3 py-1.5 text-xs font-extrabold text-white transition hover:bg-brand-600 active:scale-95"
+                          )}
+                        >
+                          <ShoppingBag className="size-3.5" aria-hidden />
+                          Review order
+                        </button>
+                      )}
                       {c.places && (
                         <ol
                           className="flex flex-col gap-2"
@@ -2126,7 +2289,7 @@ export function TodayView({
                               <a
                                 href={p.maps_url}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className={cn(
                                   focusRing,
                                   "shrink-0 rounded-lg border border-border px-2.5 py-1.5 text-xs font-extrabold transition hover:border-brand-500 hover:text-brand-600"
@@ -2152,7 +2315,7 @@ export function TodayView({
                                   key={src.uri}
                                   href={src.uri}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noopener noreferrer"
                                   className="rounded underline underline-offset-2 hover:text-foreground"
                                 >
                                   {src.title}
@@ -2164,7 +2327,7 @@ export function TodayView({
                             <a
                               href={c.maps_url}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               className="rounded font-bold text-brand-600 underline-offset-2 hover:underline dark:text-brand-400"
                             >
                               Search on Google Maps
@@ -2443,7 +2606,7 @@ export function TodayView({
                   : CHECKOUT.instamart
               }
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className={cn(
                 focusRing,
                 "flex shrink-0 items-center text-sm font-extrabold uppercase tracking-wide"

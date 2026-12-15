@@ -105,7 +105,7 @@ the repo at `/opt/forkcast` yourself, as the first two lines do.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-sudo git clone https://github.com/JTiscodin/Swiggy-Builder.git /opt/forkcast
+sudo git clone https://github.com/JTiscodin/ForkCast.git /opt/forkcast
 sudo bash /opt/forkcast/deploy/gcp-setup.sh forkcast-api.duckdns.org
 ```
 

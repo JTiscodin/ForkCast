@@ -7,6 +7,8 @@ Wants=network-online.target
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu/Swiggy-Builder/backend
+# India time for "today", the nightly job and reminders (cloud VMs run on UTC); backend/.env is read too late for TZ
+Environment=TZ=Asia/Kolkata
 # 127.0.0.1 only: the outside world reaches it through Caddy (HTTPS), never directly
 ExecStart=/home/ubuntu/Swiggy-Builder/backend/.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8343
 Restart=always

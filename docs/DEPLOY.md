@@ -37,7 +37,7 @@ sudo apt update && sudo apt install -y python3-venv git caddy
 sudo iptables -I INPUT 6 -p tcp -m multiport --dports 80,443 -j ACCEPT
 sudo netfilter-persistent save
 
-git clone https://github.com/JTiscodin/Swiggy-Builder.git
+git clone https://github.com/JTiscodin/ForkCast.git Swiggy-Builder
 cd Swiggy-Builder/backend
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
