@@ -46,7 +46,7 @@ echo "Backend : http://localhost:${BACKEND_PORT}   [python: $PY]"
 (cd backend && exec "$PY" -m uvicorn app:app --port "$BACKEND_PORT") &
 BACKEND_PID=$!
 echo "Website : http://localhost:${FRONTEND_PORT}"
-(cd web && exec node node_modules/next/dist/bin/next dev --port "$FRONTEND_PORT") &
+(cd web && exec node node_modules/next/dist/bin/next dev --webpack --port "$FRONTEND_PORT") &
 WEB_PID=$!
 
 echo ""

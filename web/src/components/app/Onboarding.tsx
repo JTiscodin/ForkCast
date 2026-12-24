@@ -287,7 +287,7 @@ export function Onboarding({
                         />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate font-medium">
-                            {a.addressTag ?? a.addressCategory ?? "Address"}
+                            {a.addressTag || a.addressCategory || "Address"}
                           </span>
                           {a.addressLine && (
                             <span className="line-clamp-2 block text-sm leading-[1.4] text-muted-foreground">

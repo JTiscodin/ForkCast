@@ -12,9 +12,11 @@ Flow:
   GET  /wallet/{user}/{month}    balance + rollover summary
   POST /wallet/{user}/{month}/close   month close -> rollover
 """
+import json
 import os
 import re
 import time as _time
+from dataclasses import asdict
 import config  # noqa: F401 — loads .env before anything reads os.environ
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,10 +27,12 @@ import auth
 from wallet_service import WalletService
 from appetite import build_profile, AppetiteProfile
 import taste_profile
+from catalog import Dish
 from catalog_fetcher import CatalogFetcher
 from optimizer import optimize, Constraint
 from plan_service import PlanService
 from order_executor import OrderExecutor
+from swiggy_mcp import SwiggyMCPError
 from swap_service import alternatives, apply_swap, SwapError
 from intake import parse_intake
 import gemini
@@ -56,17 +60,13 @@ STATE = {
 
 def _build_client():
     """Try to build a live Swiggy client. Returns client or None (never raises)."""
-    from swiggy_mcp import SwiggyMCPClient, SwiggyMCPError
+    from swiggy_mcp import SwiggyMCPClient, SwiggyMCPError, token_expired
+    if token_expired(os.environ.get("SWIGGY_MCP_TOKEN"), within=86400):   # renew early: an expired one can't be
+        import swiggy_auth
+        swiggy_auth.refresh()
     try:
         return SwiggyMCPClient()
     except SwiggyMCPError as e:
-        if getattr(e, "expired", False):
-            import swiggy_auth
-            if swiggy_auth.refresh():
-                try:
-                    return SwiggyMCPClient()
-                except SwiggyMCPError as e2:
-                    e = e2
         print(f"[auth] no live Swiggy client: {e}")
         # Distinguish a dead JWT from a missing token: an expired JWT must
         # prompt a re-login (the .env token is stale), a missing one just
@@ -83,9 +83,11 @@ def _init_runtime(keep_address=False):
     the account (and its saved addresses) may have changed, so a pick from a
     previous session must not survive. The frontend re-syncs its pick via
     POST /address right after onboarding / session restore. A token refresh
-    (keep_address) is the same account: a page left open keeps ordering to its pick.
+    (keep_address) is the same account: a page left open keeps ordering to its pick,
+    and its menus stay cached (unless they are demo ones from while we were logged out).
     """
-    _CATALOG_CACHE.clear()
+    if not keep_address or STATE["client"] is None:
+        _CATALOG_CACHE.clear()
     if not keep_address:
         STATE["address_id"] = ADDRESS_ID
     STATE["token_expired"] = False
@@ -111,7 +113,9 @@ import threading
 
 _CATALOG_CACHE = {}    # cache_key -> [Dish]
 _CATALOG_AT = {}       # cache_key -> fetch time (live TTL)
-CATALOG_TTL_S = int(os.environ.get("CATALOG_TTL_S", "1800"))
+CATALOG_TTL_S = int(os.environ.get("CATALOG_TTL_S", "86400"))   # one build a day: Swiggy bans bulk export
+CATALOG_PARTIAL_S = 1800   # a half-fetched pool is only kept this long
+LOOKUP_TTL_S = 1800        # one Instamart search or restaurant menu: small, and its stock and prices move all day
 CATALOG_RETRY_S = 300  # after a failed refresh, serve the old pool this long before trying again
 # one live build per catalogue at a time: the boot warm-up plus a first request used to build twice and
 # draw 429s. Per key: one lock made a non-veg user's first open wait behind the veg warm-up too.
@@ -196,30 +200,67 @@ def get_catalog(veg_only=False, high_protein=False):
     key = (("veg" if veg_only else "all")
            + ("+protein" if high_protein else "")
            + f"@{addr}")
-    # live menus go stale (sold out, closed); refetch after the TTL so the daily
-    # on-open stale check sees it. A failed refetch keeps the old pool.
+    # live menus go stale; refetch after the TTL. In between, the on-open stock check
+    # drops sold-out dishes (_stock). A failed refetch keeps the old pool.
     def stale():
         return key not in _CATALOG_CACHE or (
             _live() and _time.time() - _CATALOG_AT.get(key, 0) > CATALOG_TTL_S)
     if stale():
         with _CATALOG_LOCKS.setdefault(key, threading.Lock()):
+            if key not in _CATALOG_CACHE and _live():
+                _load_pool(key)   # a restart must not search the whole catalogue again
             if stale():   # the build we waited on may have been this one
                 _refresh_catalog(key, addr, veg_only, high_protein)
     return _CATALOG_CACHE[key]
 
 
+def _save_pool(key):
+    try:
+        rows = json.dumps([asdict(d) for d in _CATALOG_CACHE[key]])
+        conn = get_conn()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS catalog_pool (key TEXT PRIMARY KEY, at REAL, dishes TEXT)")
+            conn.execute("DELETE FROM catalog_pool WHERE at < ?", (_time.time() - 2 * CATALOG_TTL_S,))
+            conn.execute("INSERT OR REPLACE INTO catalog_pool VALUES (?,?,?)", (key, _CATALOG_AT[key], rows))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 — only costs a rebuild after the next restart
+        print(f"[catalog] could not save the pool: {e}")
+
+
+def _load_pool(key):
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT at, dishes FROM catalog_pool WHERE key=?", (key,)).fetchone()
+        finally:
+            conn.close()
+        if row:
+            pool = [Dish(**{**d, "tags": tuple(d["tags"]), "health_tags": tuple(d["health_tags"])})
+                    for d in json.loads(row["dishes"])]
+            _CATALOG_AT[key] = row["at"]
+            _CATALOG_CACHE[key] = pool
+    except Exception as e:  # noqa: BLE001 — no table yet, or a Dish from an older version: build a new pool
+        print(f"[catalog] no saved pool: {e}")
+
+
 def _refresh_catalog(key, addr, veg_only, high_protein):
     # Pass the address explicitly — the fetcher's own address_id
     # was baked in at construction and may predate the user's pick.
+    fetcher = STATE["fetcher"]
     try:
-        fresh = STATE["fetcher"].fetch(
+        fresh = fetcher.fetch(
             address_id=addr, veg_only=veg_only, high_protein=high_protein)
         # per-query failures (429s) are swallowed upstream and can yield an empty
         # pool; caching that would blank every menu until the TTL ran out
         if not fresh and _live():
             raise RuntimeError("live catalog fetch returned no dishes")
         _CATALOG_CACHE[key] = fresh
-        _CATALOG_AT[key] = _time.time()
+        _CATALOG_AT[key] = _time.time() - (
+            max(0, CATALOG_TTL_S - CATALOG_PARTIAL_S) if getattr(fetcher, "incomplete", False) else 0)
+        if _live():
+            _save_pool(key)
     except Exception:
         if key not in _CATALOG_CACHE:
             raise
@@ -1144,7 +1185,7 @@ def _cache_put(cache, key, rows):
     now = _time.time()
     if len(cache) >= _CACHE_MAX:
         for k, (at, _) in sorted(list(cache.items()), key=lambda kv: kv[1][0]):   # list(): other requests write too
-            if now - at < CATALOG_TTL_S and len(cache) < _CACHE_MAX:
+            if now - at < LOOKUP_TTL_S and len(cache) < _CACHE_MAX:
                 break
             cache.pop(k, None)
     cache[key] = (now, rows)
@@ -1161,7 +1202,7 @@ def _daily_deps():
             # cached per address+query: menus are rebuilt often and Instamart 429s fast
             k = (STATE["address_id"], q)
             hit = _IM_CACHE.get(k)
-            if hit and _time.time() - hit[0] < CATALOG_TTL_S:
+            if hit and _time.time() - hit[0] < LOOKUP_TTL_S:
                 return hit[1]
             rows = _ims(im, STATE["address_id"], q, limit=10)
             _cache_put(_IM_CACHE, k, rows)
@@ -1174,13 +1215,13 @@ def _daily_deps():
                 if d]
 
     def menu_fn(restaurant_id):
-        """One restaurant's full menu (get_restaurant_menu), flattened; cached like the catalogue."""
+        """One restaurant's full menu (get_restaurant_menu), flattened; cached for LOOKUP_TTL_S."""
         f = STATE["fetcher"]
         if not _live() or f is None:
             return None
         k = (STATE["address_id"], str(restaurant_id))
         hit = _MENU_CACHE.get(k)
-        if hit and _time.time() - hit[0] < CATALOG_TTL_S:
+        if hit and _time.time() - hit[0] < LOOKUP_TTL_S:
             return hit[1]
         rows = []
         for page in range(1, 4):
@@ -1221,7 +1262,11 @@ def _stock(item):
     from catalog_fetcher import _iter_items
     for it in _iter_items(resp):
         if str(it.get("menu_item_id") or it.get("id")) == str(item["id"]):
-            return str(it.get("inStock", 1)) not in ("0", "False", "false")
+            ok = str(it.get("inStock", 1)) not in ("0", "False", "false")
+            if not ok:   # the pool lives a day: left in, the rebuild would pick the same sold-out dish again
+                for k, pool in list(_CATALOG_CACHE.items()):
+                    _CATALOG_CACHE[k] = [d for d in pool if d.dish_id != str(item["id"])]
+            return ok
     return None
 
 
@@ -1271,12 +1316,17 @@ def _city_in(address_line):
 
 
 def _daily(fn):
-    """Run fn(conn, deps) with a connection; ValueError -> 400."""
+    """Run fn(conn, deps) with a connection; ValueError -> 400, Swiggy not answering -> 503."""
     conn = get_conn()
     try:
         return fn(conn, _daily_deps())
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except (SwiggyMCPError, RuntimeError) as e:   # RuntimeError: a catalogue build that found nothing
+        if _mark_expired_token(e):
+            raise HTTPException(401, "Swiggy login expired — please reconnect.")
+        print(f"[daily] Swiggy: {e}")
+        raise HTTPException(503, "Swiggy isn't answering right now. Try again in a few minutes.")
     finally:
         conn.close()
 
@@ -1369,11 +1419,13 @@ def daily_save_profile(user_id: int, body: DailyProfileIn, request: Request):
         # a profile change (weekday diet, allergies…) invalidates unordered menus from today
         # on; the live/dry-run switch alone changes no card, so it keeps them
         if set(body.model_dump(exclude_none=True)) - {"mode", "quiz_picks"} or body.quiz_picks:
-            conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=? AND id NOT IN ("   # a failed order keeps nothing
-                         "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id "
-                         "WHERE o.status IN ('placed','dry_run','unknown'))",
-                         (user_id, daily.local_now().date().isoformat()))
-            conn.commit()
+            conn.commit()   # never wait for an order while holding the database it has to write to
+            with daily._ORDER_LOCK:   # a cart being built right now lands first, so its card is kept
+                conn.execute("DELETE FROM daily_menu WHERE user_id=? AND date>=? AND id NOT IN ("   # a failed order keeps nothing
+                             "SELECT c.menu_id FROM menu_card c JOIN order_record o ON o.card_id=c.id "
+                             "WHERE o.status IN ('placed','dry_run','unknown'))",
+                             (user_id, daily.local_now().date().isoformat()))
+                conn.commit()
         return {"profile": p, "history_items": pulled}
     return _daily(go)
 
@@ -1418,18 +1470,22 @@ def daily_card_edit(user_id: int, card_id: int, body: CardEditIn):
 
 
 @app.post("/daily/{user_id}/order/{card_id}")
-def daily_order(user_id: int, card_id: int, request: Request, preview: bool = False, address_id: str | None = None):
+def daily_order(user_id: int, card_id: int, request: Request, preview: bool = False, address_id: str | None = None,
+                expected_total: float | None = None):
+    """expected_total: the previewed amount the user agreed to; a real order at another total is not placed."""
     # a per-order address only from the owner's machine: the Swiggy account (and its addresses) is server-wide
     pick = address_id if address_id and auth.is_local(request) else None
 
     def go(c, d):
+        if address_id and not pick and address_id != str(d["address_id"]):   # never deliver somewhere they didn't choose
+            raise ValueError("The delivery address can't be changed from this device. Leave it on the default to continue.")
         live = not preview and (daily.get_profile(c, user_id) or {}).get("mode") == "live"
         if live and not _live():
             raise ValueError("Swiggy isn't connected, so no real order can be placed. Connect Swiggy and try again.")
         if live and not _may_order_live(request):   # per order: a profile set live while it was allowed stays live
             raise ValueError("Live ordering is switched off on this server. Switch to dry run: it still builds the real cart.")
         return daily.order(c, user_id, card_id, d["food_exec"], d["im_client"],
-                           pick or d["address_id"], confirm=True, preview=preview)
+                           pick or d["address_id"], confirm=True, preview=preview, expected_total=expected_total)
     return _daily(go)
 
 
@@ -1453,6 +1509,8 @@ def daily_feedback(user_id: int, body: FeedbackIn):
             daily.record_card(conn, user_id, card, t, card["position"])
         else:
             raise ValueError("type must be up|down|not_today|never|rating")
+        if t in ("never", "not_today"):
+            daily.drop_card(conn, card)
         daily.write_memory_md(conn, user_id)
         return {"ok": True}
     return _daily(go)
@@ -1563,6 +1621,10 @@ def run_nightly():
     import swiggy_auth
     if STATE["mode"] == "mcp" and swiggy_auth.refresh():
         _init_runtime(keep_address=True)
+    # rebuild yesterday's pools now: they would run out later today, with someone waiting
+    for k, at in list(_CATALOG_AT.items()):
+        if _time.time() - at > CATALOG_TTL_S / 2:
+            _CATALOG_AT[k] = 0
     conn = get_conn()
     try:
         deps = _daily_deps()
@@ -1613,7 +1675,7 @@ if os.environ.get("DAILY_SCHEDULER", "1") == "1":
 
 
 def _warm_catalog():
-    # a cold live catalog is ~80s of search_menu calls; pay it at boot, not on first open
+    # a cold live catalog is ~30 Swiggy calls; pay it at boot (when no saved pool is fresh), not on first open
     _ensure_address()
     for veg in (True, False):
         try:

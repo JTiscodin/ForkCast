@@ -214,7 +214,7 @@ def test_swap_catalog_falls_back_to_cached_pools_when_the_fetch_fails(monkeypatc
 def test_query_caches_stay_bounded():
     t = time.time()
     cache = {("a1", f"q{i}"): (t - i / 1000, []) for i in range(app_mod._CACHE_MAX)}   # q499 is the oldest
-    cache[("a1", "q7")] = (t - app_mod.CATALOG_TTL_S - 1, [])                           # expired
+    cache[("a1", "q7")] = (t - app_mod.LOOKUP_TTL_S - 1, [])                           # expired
     app_mod._cache_put(cache, ("a1", "new"), ["row"])
     assert len(cache) == app_mod._CACHE_MAX and ("a1", "q7") not in cache and cache[("a1", "new")][1] == ["row"]
     app_mod._cache_put(cache, ("a1", "newer"), [])
@@ -276,3 +276,78 @@ def test_addon_skipped_after_an_unknown_restaurant_order_says_so(conn):
             raise SwiggyMCPError("read timed out", unknown=True)
     orders = daily.order(conn, 1, card["id"], NoAnswer(), None, "a1", confirm=True)["orders"]
     assert [o["status"] for o in orders] == ["unknown", "failed"] and "couldn't confirm" in orders[1]["error"]
+
+
+def test_profile_save_keeps_the_card_of_a_cart_being_built(remote):
+    client, uid, h = remote
+    mid, cid = _menu(uid, "lunch")
+    done = []
+    save = threading.Thread(target=lambda: done.append(
+        client.post(f"/daily/{uid}/profile", json={"allergies": ["peanut"]}, headers=h).status_code))
+    with daily._ORDER_LOCK:   # Swiggy is still answering
+        save.start()
+        save.join(2)
+        assert not done
+        c = db.get_conn()
+        c.execute("INSERT INTO order_record (card_id, platform, status, mode) VALUES (?, 'food', 'dry_run', 'dry_run')", (cid,))
+        c.commit()
+    save.join(20)
+    left = c.execute("SELECT 1 FROM daily_menu WHERE id=?", (mid,)).fetchone()
+    c.close()
+    assert done == [200] and left
+
+
+def test_today_survives_swiggy_being_down(conn, remote, monkeypatch):
+    def down(veg_only):
+        raise SwiggyMCPError("Swiggy isn't accepting our requests right now (HTTP 403)")
+    daily.save_profile(conn, 1, {"slots": ["lunch"]})
+    view(conn)                                                    # lunch is built, then Swiggy goes down
+    daily.save_profile(conn, 1, {"slots": ["lunch", "dinner"]})
+    slots = daily.today(conn, 1, DAY, NOW, down, im_fn)["slots"]
+    assert slots[0]["cards"] and not slots[1]["cards"]            # dinner can't be built; lunch still shows
+    client, uid, h = remote
+    monkeypatch.setattr(app_mod, "get_catalog", down)
+    client.post(f"/daily/{uid}/profile", json={"slots": ["lunch"]}, headers=h)
+    r = client.get(f"/daily/{uid}/today", headers=h)
+    assert r.status_code == 503 and "isn't answering" in r.json()["detail"] and "403" not in r.text
+
+
+def test_remote_order_to_another_address_is_refused_not_redirected(remote, monkeypatch):
+    client, uid, h = remote
+    _, cid = _menu(uid, "lunch")
+    sent = []
+    monkeypatch.setattr(app_mod.daily, "order", lambda *a, **k: sent.append(a[5]) or {})
+    monkeypatch.setitem(app_mod.STATE, "address_id", "home")
+    r = client.post(f"/daily/{uid}/order/{cid}?address_id=office", headers=h)
+    assert r.status_code == 400 and "address" in r.json()["detail"] and not sent
+    assert client.post(f"/daily/{uid}/order/{cid}?address_id=home", headers=h).status_code == 200 and sent == ["home"]
+
+
+def test_not_today_really_leaves_the_day(conn):
+    """Browser test 2026-12-25: "Swapped Rajma Chawal out for today" and the dish came back in another spot."""
+    today = daily.local_now().date()
+    names = lambda: [c["items"][0]["name"] for c in daily.today(conn, 1, today, NOW, dishes_fn, im_fn)["slots"][0]["cards"]]  # noqa: E731
+    daily.save_profile(conn, 1, {"slots": ["lunch"]})
+    dish = names()[0]
+    card = daily.today(conn, 1, today, NOW, dishes_fn, im_fn)["slots"][0]["cards"][0]
+    daily.record_card(conn, 1, daily.get_card(conn, card["id"]), "not_today", 0)
+    daily.build_day(conn, 1, today, dishes_fn, im_fn, slots=["lunch"])
+    assert names() and dish not in names()
+    conn.execute("UPDATE feedback_event SET ts=datetime(ts, '-1 day')")   # tomorrow it may come back
+    daily.build_day(conn, 1, today, dishes_fn, im_fn, slots=["lunch"])
+    assert dish in names()
+
+
+def test_never_removes_the_card_even_when_the_meal_has_a_cart(remote):
+    client, uid, h = remote
+    mid, carted = _menu(uid, "lunch", "dry_run")
+    c = db.get_conn()
+    items = c.execute("SELECT items FROM menu_card WHERE id=?", (carted,)).fetchone()[0].replace("Rajma Chawal", "Poha")
+    other = c.execute("INSERT INTO menu_card (menu_id, role, position, items, price) VALUES (?, 'new', 1, ?, 90)",
+                      (mid, items)).lastrowid
+    c.commit()
+    for card in (other, carted):   # the card in the cart stays: it is what the user is about to pay for
+        assert client.post(f"/daily/{uid}/feedback", json={"card_id": card, "type": "never"}, headers=h).status_code == 200
+    left = [r[0] for r in c.execute("SELECT id FROM menu_card WHERE menu_id=?", (mid,))]
+    c.close()
+    assert left == [carted]

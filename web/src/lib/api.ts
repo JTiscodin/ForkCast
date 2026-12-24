@@ -152,10 +152,12 @@ export const api = {
     req<{ sides: (CardItem & { group?: string })[]; addons: CardItem[] }>(`/daily/${user_id}/card/${card_id}/options`, { slow: true }),
   editCard: (user_id: number, card_id: number, body: { sides: { id: string; quantity: number }[]; addons: { id: string; quantity: number }[] }) =>
     req<MenuCard>(`/daily/${user_id}/card/${card_id}/edit`, { method: "POST", body, slow: true }),
-  orderCard: (user_id: number, card_id: number, preview = false, address_id?: string) => {
+  /** expected_total: the previewed payable; the server refuses the order if Swiggy's total has changed since. */
+  orderCard: (user_id: number, card_id: number, preview = false, address_id?: string, expected_total?: number) => {
     const q = new URLSearchParams();
     if (preview) q.set("preview", "true");
     if (address_id) q.set("address_id", address_id);
+    if (expected_total !== undefined) q.set("expected_total", String(expected_total));
     return req<OrderOutcome>(`/daily/${user_id}/order/${card_id}${q.size ? `?${q}` : ""}`, { method: "POST", slow: true });
   },
   feedback: (user_id: number, card_id: number, type: string, value?: number) =>

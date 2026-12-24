@@ -84,3 +84,13 @@ def test_quality_gate_flags_diet_and_allergen(conn):
                                     {"id": 2, "items": [{"source": "instamart", "name": "Peanut Chikki"}]}]}]}
     rules = {(i["card_id"], i["rule"]) for i in plan_quality.check_day(conn, v)}
     assert {(1, "diet"), (2, "allergen")} <= rules
+
+
+@pytest.mark.parametrize("typed, dish, allergen", [
+    ("nuts", "Peanut Chaat", "peanut"), ("nuts", "Kaju Curry", "tree_nut"),
+    ("seafood", "Prawn Curry", "shellfish"), ("seafood", "Fish Fry", "fish")])
+def test_nuts_and_seafood_cover_both_allergens(typed, dish, allergen):
+    mine = [{"name": typed, "severe": False}]
+    assert daily._name_allergen(dish, mine) == typed and not daily._name_allergen("Dal Fry", mine)
+    chutney = {"name": "Chef Special", "source": "food", "allergens": [{"name": allergen, "how": "core"}]}
+    assert daily._allergy_check([chutney], mine)[0] == typed

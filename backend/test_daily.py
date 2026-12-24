@@ -15,7 +15,7 @@ from order_executor import OrderExecutor
 
 DAY = date(2026, 11, 4)          # a Wednesday (weekday 2)
 NOW = datetime(2026, 11, 4, 9, 0)
-IM = {"curd": [{"id": "c1", "name": "Dahi 400g", "price": 35}],
+IM = {"curd": [{"id": "dahi1", "name": "Dahi 400g", "price": 35}],
       "banana": [{"id": "b1", "name": "Banana 6pc", "price": 40}],
       "eggs": [{"id": "e1", "name": "Eggs 6pc", "price": 54}],
       "bread": [{"id": "br", "name": "Bread", "price": 45}],

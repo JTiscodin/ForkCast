@@ -21,6 +21,7 @@ from datetime import timedelta
 
 import daily
 import gemini
+import swiggy_mcp
 
 MAX_STEPS = 3
 DEADLINE_S = 22   # the whole answer, tools included: the browser waits with no timeout of its own
@@ -144,7 +145,8 @@ _TOOL_FNS = ("search", "add", "order", "log", "pref", "explain", "gaps")
 def route(msg, now=None):
     """Keyword fallback: message -> (tool, args)."""
     m = msg.lower()
-    slot = next((s for s in daily.SLOTS if s in m), None) or _slot_now(now)
+    said = next((s for s in daily.SLOTS if s in m), None)
+    slot = said or _slot_now(now)
     hit = re.search(r"(?:stop suggesting|never show|no more|don't show|dont show)\s+(.+)", m)
     if hit:   # before "had": "stop suggesting paneer, I had enough" is a preference
         return "pref", {"action": "never", "dimension": "ingredient", "key": hit.group(1).strip(" .!")}
@@ -159,7 +161,7 @@ def route(msg, now=None):
                     r"(?:\s+one)?(?:\s+(?:to|for|in|into|at)\b.*)?[\s.!]*$", m)
     if hit:
         n = int(hit.group(2)) if hit.group(2) else _ORDINALS.index(hit.group(3)) % 5 + 1
-        return "add", {"index": n - 1, "slot": slot, **({"order": True} if hit.group(1) == "order" else {})}
+        return "add", {"index": n - 1, **({"slot": said} if said else {}), **({"order": True} if hit.group(1) == "order" else {})}
     hit = re.search(r"why .*?#?(\d+)", m)
     if hit:
         return "explain", {"card_id": int(hit.group(1))}
@@ -409,7 +411,7 @@ def _deliverable(conn, user_id, profile, day, slot, words, flags, a, deps):
             top.append(c)
         if len(top) == 5:
             break
-    _LAST[user_id] = top
+    _LAST[user_id] = [{**c, "slot": slot} for c in top]   # "add the first one" goes to the meal they asked about
     label = "high-protein food" if flags.get("protein") else "something light" if flags.get("light") else ""
     return {"query": " ".join(words) or label, "best": flags["best"],
             "results": [{"index": i, "name": c["items"][0]["name"], "price": c["price"],
@@ -418,7 +420,7 @@ def _deliverable(conn, user_id, profile, day, slot, words, flags, a, deps):
                          "image_url": c["items"][0].get("image_url") or "",
                          "source": c["items"][0]["source"], "veg": c["items"][0].get("veg", True),
                          "kcal": round(c["nutrients"].get("kcal") or 0)} for i, c in enumerate(top)],
-            "excluded_for_allergies": len(excluded), "slow": slow}
+            "excluded_for_allergies": len(excluded), "slow": slow or swiggy_mcp.blocked()}
 
 
 def _by(deadline, fn, *args, **kw):
@@ -451,7 +453,7 @@ def _add(conn, user_id, a, deps, now):
     if not 0 <= i < len(found):
         raise ValueError("that result isn't on my list any more, search again and pick from the new list")
     c = found[i]
-    slot = a.get("slot") or _slot_now(now)
+    slot = a.get("slot") or c.get("slot") or _slot_now(now)
     if slot not in daily.SLOTS:
         raise ValueError("bad slot")
     d = now.date().isoformat()
@@ -479,9 +481,7 @@ def _order(conn, user_id, a, deps, now):
 
 
 def _log(conn, user_id, a, deps, now):
-    names = daily.parse_food_text(a.get("text", ""))
-    if not names:
-        raise ValueError("couldn't read any dish names")
+    names = daily.parse_food_text(a.get("text", ""))   # [] = "I ate nothing": a skipped meal
     res = daily.log_food(conn, user_id, now.date(), a.get("slot") or _slot_now(now), "chat_log", names)
     return {"logged": names, **res}
 
@@ -546,6 +546,8 @@ def _summarize(trace):
     if t["tool"] == "order":
         return f"{r['name']} (₹{r['price']:.0f}) is in today's cards. Tap Review order to check it and confirm."
     if t["tool"] == "log":
+        if not r["logged"]:
+            return "Okay, I've marked that meal as skipped."
         return f"Logged {', '.join(r['logged'])} (~{r['nutrients']['kcal']:.0f} kcal)."
     if t["tool"] == "pref":
         did = "I won't suggest" if r["action"] == "never" else f"noted that you {r['action']}"
@@ -576,7 +578,7 @@ def _search_reply(r):
         return ("Swiggy isn't connected, so I can only search the sample menu. "
                 "Reconnect Swiggy from the top bar to search restaurants near you.")
     if r.get("slow"):
-        return f"Swiggy is slow right now, so I couldn't search {dish} near you. Try again in a minute."
+        return f"Swiggy isn't answering right now, so I couldn't search {dish} near you. Try again in a few minutes."
     hidden = r.get("excluded_for_allergies")
     return (f"I couldn't find {dish} near you that fits your diet and allergy rules."
             + (f" {hidden} option{'s' if hidden > 1 else ''} hidden for your allergies." if hidden else ""))

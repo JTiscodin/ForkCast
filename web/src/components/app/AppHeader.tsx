@@ -63,7 +63,7 @@ export function AppHeader({
           <div className="hidden items-center gap-1.5 rounded-full border border-border bg-surface-elevated px-3 py-1.5 text-sm leading-[1.4] text-muted-foreground sm:flex">
             <MapPin className="size-3.5 text-brand-500" strokeWidth={2.4} aria-hidden />
             <span className="max-w-[180px] truncate">
-              {address.addressTag ?? address.addressCategory ?? "Delivery address"}
+              {address.addressTag || address.addressCategory || "Delivery address"}
             </span>
           </div>
         )}
@@ -91,7 +91,9 @@ export function AppHeader({
               live ? "bg-success animate-pulse" : "bg-muted-foreground"
             )}
           />
-          {live ? "Swiggy connected" : "Swiggy not connected"}
+          {/* phones: the app's own name needs the room; screen readers still hear "Swiggy" */}
+          <span className="max-sm:sr-only">Swiggy</span>
+          {live ? "connected" : "not connected"}
         </span>
       </div>
     </header>

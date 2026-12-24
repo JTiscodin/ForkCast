@@ -318,7 +318,7 @@ export function DailyOnboarding({
         </div>
       </Section>
 
-      <Section n={7} title={`Pick up to 5 dishes you love (${shownPicks}/5)`}>
+      {quiz.length > 0 && <Section n={7} title={`Pick up to 5 dishes you love (${shownPicks}/5)`}>
         {quiz.map((d) => (
           <Chip
             key={d}
@@ -333,7 +333,7 @@ export function DailyOnboarding({
             {d}
           </Chip>
         ))}
-      </Section>
+      </Section>}
 
       <p className={cn(surfaces.well, "p-3 text-xs text-muted-foreground")}>
         Wellness guidance only, not medical advice. Medical conditions (diabetes, BP, PCOS, pregnancy) aren&apos;t

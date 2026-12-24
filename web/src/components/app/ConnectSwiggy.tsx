@@ -85,7 +85,7 @@ export function ConnectSwiggy({ onConnected }: { onConnected: () => void }) {
         <p className="text-sm leading-[1.4] text-muted-foreground">
           You sign in on Swiggy&apos;s own page; Forkcast never sees your password. We use the
           connection to read menus and your saved addresses, and to build a cart when you ask.
-          Orders are cash on delivery and always need your confirmation.
+          Nothing is ordered until you confirm it, and you can pay on the Swiggy app or on delivery.
         </p>
       </div>
 

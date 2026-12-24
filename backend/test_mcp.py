@@ -92,12 +92,12 @@ class _TwoPageMCPClient:
         return {"success": True}
 
 
-def test_search_pagination_follows_next_offset():
+def test_search_pagination_follows_next_offset(monkeypatch):
     """fetch() must follow nextOffset to a second page, pass the offset back,
     and merge items from both pages into the pool."""
-    from catalog_fetcher import SEARCH_PAGES
+    import catalog_fetcher
 
-    assert SEARCH_PAGES >= 2, "SEARCH_PAGES default must fetch at least two pages"
+    monkeypatch.setattr(catalog_fetcher, "SEARCH_PAGES", 2)   # the default is one page (Swiggy call volume)
 
     client = _TwoPageMCPClient()
     f = CatalogFetcher(mode="mcp", mcp_client=client, address_id="addr1")

@@ -33,8 +33,8 @@ export function DishImage({
   rounded?: string;
 }) {
   const normalized = normalizeSwiggyUrl(src);
-  const [failed, setFailed] = useState(false);
-  const showImage = Boolean(normalized) && !failed;
+  const [failed, setFailed] = useState<string | null>(null);   // the URL that failed: a swapped dish gets a new try
+  const showImage = Boolean(normalized) && failed !== normalized;
 
   if (!showImage) {
     return (
@@ -58,7 +58,7 @@ export function DishImage({
       fill
       sizes={sizes}
       unoptimized
-      onError={() => setFailed(true)}
+      onError={() => setFailed(normalized)}
       className={cn("object-cover", rounded, className)}
     />
   );

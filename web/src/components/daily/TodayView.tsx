@@ -35,7 +35,7 @@ import {
   X,
 } from "lucide-react";
 
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { clearSession } from "@/lib/session";
 import type {
   SwiggyAddress,
@@ -133,23 +133,22 @@ function greeting(h: number) {
 /**
  * Service attribution required by the Swiggy builders brand guidelines: one badge
  * per service, visible from discovery through confirmation, exact spelling.
+ * Compact size: logo 24px, text 14px, 8px gap and clear space, solid backing.
  */
 const BRAND = {
-  Swiggy: { src: "/brand/swiggy.png", w: 2500, h: 731 },
-  Instamart: { src: "/brand/instamart.png", w: 768, h: 290 },
+  // shortcut: wordmark files, w = width at 24px high; the guidelines want Swiggy's square logos (w: 24), swap them in when downloaded
+  food: { name: "Swiggy", src: "/brand/swiggy.png", w: 82 },
+  instamart: { name: "Instamart", src: "/brand/instamart.png", w: 63 },
 } as const;
-function PoweredBy({ service }: { service: "Swiggy" | "Instamart" }) {
-  const b = BRAND[service];
+type Platform = keyof typeof BRAND;
+function PoweredBy({ platform }: { platform: Platform }) {
+  const b = BRAND[platform];
   return (
-    <span className="inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-white px-2 text-[10px] font-semibold text-neutral-600">
-      Powered by
-      <Image
-        src={b.src}
-        alt={service}
-        width={b.w}
-        height={b.h}
-        className={service === "Swiggy" ? "h-2.5 w-auto" : "h-3.5 w-auto"}
-      />
+    // wraps rather than clips: a card can be narrower than the badge
+    <span className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg bg-white p-2 text-sm font-semibold text-neutral-700">
+      {/* decorative: the text beside it already names the service */}
+      <Image src={b.src} alt="" width={b.w} height={24} className="h-6 w-auto" />
+      Powered by {b.name}
     </span>
   );
 }
@@ -269,6 +268,9 @@ const CHECKOUT = {
   food: "https://www.swiggy.com/checkout",
   instamart: "https://www.swiggy.com/instamart",
 };
+// Swiggy's wording rule for cash-on-delivery orders: never cash-only, always offer the app too
+const PAY =
+  "pay on the Swiggy app any time till your order reaches you, or pay on delivery";
 
 function MealCard({
   card,
@@ -286,7 +288,8 @@ function MealCard({
   dryRun: boolean;
   addressLabel: string;
   userId: number;
-  onOrder: (c: MenuCard, addressId?: string) => Promise<void>;
+  /** true: the price changed since the preview and nothing was ordered, so review again */
+  onOrder: (c: MenuCard, addressId?: string, expectedTotal?: number) => Promise<boolean>;
   onFeedback: (c: MenuCard, type: string) => Promise<void>;
   onChanged: () => void;
 }) {
@@ -317,10 +320,24 @@ function MealCard({
         behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
       panelRef.current?.querySelector("button")?.focus({ preventScroll: true });
-    } else if (moved.current) orderRef.current?.focus();
-  }, [confirming]);
+    } else if (moved.current)
+      // once ordered there is no order button: focus the card, whose status now says so
+      (orderRef.current ?? document.getElementById(`card-${card.id}`))?.focus({ preventScroll: true });
+  }, [confirming, card.id]);
+  // the button is disabled while Swiggy answers, which drops focus: give it back for the next step
+  useEffect(() => {
+    if (confirming && !busy && document.activeElement === document.body)
+      panelRef.current?.querySelector("button")?.focus({ preventScroll: true });
+  }, [confirming, busy]);
+  const total =summary?.orders.reduce(
+    (t, o) => t + (o.status === "failed" ? 0 : o.amount),
+    0
+  );
   const main = card.items[0];
   const grocery = main.source === "instamart";
+  const platforms = (["food", "instamart"] as const).filter((p) =>
+    card.items.some((i) => i.source === p)
+  );
   const sides = grocery ? [] : card.items.slice(1).filter((i) => !i.addon);
   const addons = card.items.filter((i) => i.addon);
   const title = grocery
@@ -343,9 +360,17 @@ function MealCard({
   const placed = slotOrder?.status === "placed" || slotOrder?.status === "unknown";
   // a cart (dry run) can be swapped for another card or ordered for real; a placed order can't
   const canOrder = !placed && !(picked && dryRun);
+  const badges = (
+    <div className="flex flex-wrap gap-2">
+      {platforms.map((p) => (
+        <PoweredBy key={p} platform={p} />
+      ))}
+    </div>
+  );
   return (
     <article
       id={`card-${card.id}`}
+      tabIndex={-1}
       data-reveal
       className={cn(
         "group/meal flex h-full flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-soft transition-shadow hover:shadow-layered",
@@ -474,7 +499,7 @@ function MealCard({
                   "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold",
                   w.startsWith("Severe")
                     ? "bg-danger/10 text-danger"
-                    : "bg-warning/12 text-warning"
+                    : "bg-amber-100 text-amber-800 dark:bg-amber-400/15 dark:text-amber-300"
                 )}
               >
                 {w.startsWith("Severe") ? (
@@ -519,7 +544,8 @@ function MealCard({
           </dl>
           <div>
             {confirming ? (
-              <div ref={panelRef} className="flex flex-col gap-2">
+              // polite: the final price replaces the button's text, and must be heard before it's confirmed
+              <div ref={panelRef} aria-live="polite" className="flex flex-col gap-2">
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -534,11 +560,10 @@ function MealCard({
                             true,
                             addrId || undefined
                           );
-                          // nothing orderable: don't offer "Place order · ₹0"
-                          const bad = r.orders.find((o) => o.status === "failed");
-                          if (bad && r.orders.every((o) => o.status === "failed"))
+                          // the first order is the meal; without it the server won't order the add-on either
+                          if (r.orders[0].status === "failed")
                             toast.error(
-                              `Swiggy can't take this order: ${bad.error ?? "try another pick"}`
+                              `Swiggy can't take this order: ${r.orders[0].error ?? "try another pick"}`
                             );
                           else setSummary(r);
                         } catch (e) {
@@ -551,10 +576,10 @@ function MealCard({
                         setBusy(false);
                         return;
                       }
-                      await onOrder(card, addrId || undefined);
+                      const review = await onOrder(card, addrId || undefined, total);
                       setBusy(false);
-                      setSummary(null);
-                      setConfirming(false);
+                      setSummary(null); // back to "Get the final price"
+                      if (!review) setConfirming(false);
                     }}
                     className={cn(
                       focusRing,
@@ -570,14 +595,8 @@ function MealCard({
                         : summary
                         ? "Placing order…"
                         : "Getting the final price…"
-                      : summary
-                      ? `Place order · ${formatINR(
-                          summary.orders.reduce(
-                            (t, o) =>
-                              t + (o.status === "failed" ? 0 : o.amount),
-                            0
-                          )
-                        )}`
+                      : total !== undefined
+                      ? `Place order · ${formatINR(total)}`
                       : dryRun
                       ? `Add to cart · ${formatINR(card.price)}`
                       : "Get the final price"}
@@ -598,9 +617,11 @@ function MealCard({
                     </button>
                   )}
                 </div>
-                {summary && (
+                {!summary ? (
+                  badges
+                ) : (
                   <ul
-                    className="rounded-lg bg-muted/60 p-2 text-xs"
+                    className="flex flex-col gap-2 rounded-lg bg-muted/60 p-2 text-xs"
                     aria-label="Order summary"
                   >
                     {main.note && (
@@ -611,28 +632,23 @@ function MealCard({
                     {summary.orders.map((o) => (
                       <li
                         key={o.platform}
-                        className="flex justify-between gap-2"
+                        className="flex flex-wrap items-center justify-between gap-2"
                       >
                         <span>
                           {o.platform === "food"
                             ? main.restaurant_name
-                            : "Instamart"}{" "}
-                          <PoweredBy
-                            service={
-                              o.platform === "food" ? "Swiggy" : "Instamart"
-                            }
-                          />
+                            : "Instamart"}
                         </span>
                         <span className="font-bold tabular-nums">
                           {o.status === "failed"
                             ? "unavailable"
                             : `${formatINR(o.amount)} to pay`}
                         </span>
+                        <span className="basis-full">
+                          <PoweredBy platform={o.platform} />
+                        </span>
                       </li>
                     ))}
-                    <li className="mt-1 text-muted-foreground">
-                      Cash on delivery
-                    </li>
                   </ul>
                 )}
                 {addrs.length > 1 ? (
@@ -672,13 +688,13 @@ function MealCard({
                 >
                   {dryRun
                     ? "Puts this in your Swiggy cart, replacing what's in it. Nothing is ordered until you check out on Swiggy, where delivery fee and taxes are added."
-                    : "Places a real order, paid by cash on delivery. It replaces what's in your Swiggy cart."}
+                    : `Places a real order. You can ${PAY}. It replaces what's in your Swiggy cart.`}
                 </p>
               </div>
             ) : (
               <div className="flex flex-col gap-1.5">
                 {picked && (
-                  <p className="flex items-center justify-between gap-2 rounded-xl bg-rating/10 px-3 py-2 text-sm font-bold text-rating">
+                  <p className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rating/10 px-3 py-2 text-sm font-bold text-rating">
                     <span className="flex items-center gap-1.5">
                       <CheckCircle2 className="size-4" aria-hidden />
                       {slotOrder?.status === "unknown"
@@ -687,21 +703,25 @@ function MealCard({
                         ? "Ordered"
                         : "In your Swiggy cart"}
                     </span>
-                    {!placed && (
-                      <a
-                        href={grocery ? CHECKOUT.instamart : CHECKOUT.food}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className={cn(
-                          focusRing,
-                          "inline-flex items-center gap-0.5 rounded text-xs font-extrabold underline-offset-2 hover:underline"
-                        )}
-                      >
-                        Check out
-                        <ExternalLink className="size-3" aria-hidden />
-                        <span className="sr-only">(opens Swiggy)</span>
-                      </a>
-                    )}
+                    {/* the meal and an Instamart add-on are two carts, each with its own checkout */}
+                    {!placed &&
+                      platforms.map((p) => (
+                        <a
+                          key={p}
+                          href={CHECKOUT[p]}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={cn(
+                            focusRing,
+                            "inline-flex items-center gap-0.5 rounded text-xs font-extrabold underline-offset-2 hover:underline"
+                          )}
+                        >
+                          Check out
+                          {platforms.length > 1 && ` on ${BRAND[p].name}`}
+                          <ExternalLink className="size-3" aria-hidden />
+                          <span className="sr-only">(opens Swiggy)</span>
+                        </a>
+                      ))}
                   </p>
                 )}
                 {placed && !picked && (
@@ -743,7 +763,7 @@ function MealCard({
                   </button>
                 )}
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-                  <PoweredBy service={grocery ? "Instamart" : "Swiggy"} />
+                  {badges}
                   <div
                     role="group"
                     aria-label="Teach Forkcast"
@@ -822,7 +842,7 @@ function RateMeal({
   const cardId = slot.ordered!.card_id;
   // a cart is checked out on Swiggy by the user, and "unknown" may not have gone through: ask, don't assume
   const sure = slot.ordered!.status === "placed";
-  const storeKey = `rated:${cardId}`;
+  const storeKey = `forkcast.rated.${cardId}`; // "forkcast." keys are cleared on sign-out; card ids can be reused after that
   const [done, setDone] = useState(() => {
     try {
       return localStorage.getItem(storeKey) === "1";
@@ -902,7 +922,7 @@ function Nudge({
       </span>
       <Input
         aria-label="Dish name (optional)"
-        placeholder="dish (optional)"
+        placeholder="Dish (optional)"
         value={text}
         onChange={(e) => setText(e.target.value)}
         className="h-8 w-40"
@@ -998,6 +1018,7 @@ export function TodayView({
   }, [data, addressLabel]);
   const chatEnd = useRef<HTMLDivElement>(null);
   const chatInput = useRef<HTMLInputElement>(null);
+  const chatPanel = useRef<HTMLElement>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const openedFrom = useRef<HTMLElement | null>(null);
   // dialog focus: into the message box on open, back to what opened it on close
@@ -1012,11 +1033,13 @@ export function TodayView({
   const [armDelete, setArmDelete] = useState(false);
 
   const loadSeq = useRef(0);
+  const loadedOn = useRef(""); // the day these meals were loaded
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
     try {
       const [t, m] = await Promise.all([api.today(userId), api.memory(userId)]);
       if (seq !== loadSeq.current) return;
+      loadedOn.current = new Date().toDateString();
       setData(t);
       setMemory(m);
       setLoadFailed(false);
@@ -1029,6 +1052,15 @@ export function TodayView({
 
   useEffect(() => {
     load();
+    // a tab left open overnight would still offer yesterday's meals to order
+    const onVisible = () => {
+      if (document.hidden || !loadedOn.current || loadedOn.current === new Date().toDateString()) return;
+      loadedOn.current = "";
+      setData(null);
+      load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, [load]);
 
   // a reminder opens /#slot-<meal>; the browser's own jump to it ran before the meals were on the page
@@ -1051,11 +1083,14 @@ export function TodayView({
       behavior: prefersReducedMotion() ? "auto" : "smooth",
       block: "nearest",
     });
-  }, [chat, thinking, plan]);
+    // a tapped suggestion or "Add" disappears or is disabled: without this, focus (and Esc) leaves the dialog
+    if (chatOpen && document.activeElement === document.body)
+      chatPanel.current?.focus();
+  }, [chat, thinking, plan, chatOpen]);
 
   useEffect(() => {
     if (!cartBar) return;
-    const t = setTimeout(() => setCartBar(null), 7000);
+    const t = setTimeout(() => setCartBar(null), 10000);
     return () => clearTimeout(t);
   }, [cartBar]);
 
@@ -1067,9 +1102,9 @@ export function TodayView({
     { scope: rootRef, dependencies: [data?.date] }
   );
 
-  async function order(card: MenuCard, addressId?: string) {
+  async function order(card: MenuCard, addressId?: string, expectedTotal?: number) {
     try {
-      const r = await api.orderCard(userId, card.id, false, addressId);
+      const r = await api.orderCard(userId, card.id, false, addressId, expectedTotal);
       const failed = r.orders.filter((o) => o.status === "failed");
       // show the new cart/order on the cards now: the card's busy state ends when this returns,
       // and waiting for load() left every card of the meal on "Add to cart" in between.
@@ -1119,8 +1154,16 @@ export function TodayView({
       else if (failed.length < r.orders.length)
         setCartBar({ title: card.items[0].name, outcome: r });
       load();
+      return !ok && failed.some((o) => o.error?.startsWith("The total changed"));
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Order failed");
+      // no answer: a real order may still have gone through, so never say "try again"
+      if (e instanceof ApiError && (e.status === 0 || e.status >= 500) && data?.profile.mode === "live")
+        toast.warning(
+          "We couldn't confirm this order: check the Swiggy app to see if your order went through before ordering again"
+        );
+      else toast.error(e instanceof Error ? e.message : "Order failed");
+      load();
+      return false;
     }
   }
 
@@ -1283,7 +1326,7 @@ export function TodayView({
       await api.saveDailyProfile(userId, { mode: next });
       toast(
         next === "live"
-          ? "Real orders on: Forkcast places them, paid by cash on delivery"
+          ? `Real orders on: you confirm each one, then ${PAY}`
           : "Cart only: Forkcast fills your Swiggy cart and you check out"
       );
       load();
@@ -1478,6 +1521,7 @@ export function TodayView({
           </button>
           <button
             type="button"
+            autoFocus // the link it replaces had focus; Cancel is the safe choice
             onClick={() => setArmDelete(false)}
             className={cn(
               focusRing,
@@ -1586,7 +1630,7 @@ export function TodayView({
               {armLive ? (
                 <span className="flex items-center gap-1 rounded-full bg-card p-1 text-xs font-bold text-foreground shadow-soft">
                   <span className="px-2 text-danger">
-                    Place real orders (cash on delivery)?
+                    Place real orders you pay for?
                   </span>
                   <button
                     type="button"
@@ -1600,6 +1644,7 @@ export function TodayView({
                   </button>
                   <button
                     type="button"
+                    autoFocus // the switch it replaces had focus; Cancel is the safe choice
                     onClick={() => setArmLive(false)}
                     className={cn(
                       focusRing,
@@ -2123,6 +2168,7 @@ export function TodayView({
               aria-hidden
             />
             <motion.section
+              ref={chatPanel}
               role="dialog"
               aria-modal="true"
               aria-label="Chat with Forkcast"
@@ -2409,11 +2455,10 @@ export function TodayView({
                               )}
                             </li>
                           ))}
-                          <li className="flex gap-1.5">
-                            <PoweredBy service="Swiggy" />
-                            {c.results.some(
-                              (r) => r.source === "instamart"
-                            ) && <PoweredBy service="Instamart" />}
+                          <li className="flex flex-wrap gap-2">
+                            {[...new Set(c.results.map((r) => r.source))].map((p) => (
+                              <PoweredBy key={p} platform={p} />
+                            ))}
                           </li>
                         </ol>
                       )}
@@ -2539,7 +2584,7 @@ export function TodayView({
           className={cn(
             focusRing,
             "fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-full bg-foreground py-3 pl-3 pr-5 font-bold text-background shadow-layered transition hover:scale-[1.03] active:scale-95",
-            cartBar && "bottom-24",
+            cartBar && "bottom-64 sm:bottom-44", // clears the bar, badges and all
             chatOpen && "hidden"
           )}
         >
@@ -2562,14 +2607,14 @@ export function TodayView({
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 80, opacity: 0 }}
             transition={{ type: "spring", stiffness: 420, damping: 34 }}
-            className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-xl items-center justify-between gap-3 rounded-xl bg-rating px-4 py-3 text-white shadow-layered"
+            className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-xl flex-wrap items-center justify-between gap-3 rounded-xl bg-rating px-4 py-3 text-white shadow-layered"
           >
             <LottiePlayer
               path="/animations/delivery-bike.json"
               className="-my-2 size-14 shrink-0"
             />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-extrabold">
+              <span className="line-clamp-2 text-sm font-extrabold">
                 {cartBar.outcome.mode === "dry_run"
                   ? "Added to your Swiggy cart"
                   : "Order placed"}{" "}
@@ -2584,15 +2629,7 @@ export function TodayView({
                   )
                   .join(" + ")}{" "}
                 to pay
-                {cartBar.outcome.mode === "dry_run"
-                  ? " · not ordered yet"
-                  : " · cash on delivery"}
-                {" · Powered by "}
-                {cartBar.outcome.orders.some(
-                  (o) => o.status !== "failed" && o.platform === "food"
-                )
-                  ? "Swiggy"
-                  : "Instamart"}
+                {cartBar.outcome.mode === "dry_run" && " · not ordered yet"}
               </span>
             </span>
             <a
@@ -2615,6 +2652,16 @@ export function TodayView({
               {cartBar.outcome.mode === "dry_run" ? "View cart" : "Track order"}{" "}
               <ChevronRight className="size-4" aria-hidden />
             </a>
+            {cartBar.outcome.mode !== "dry_run" && (
+              <span className="basis-full text-xs">You can {PAY}.</span>
+            )}
+            <span className="flex basis-full flex-wrap gap-2">
+              {cartBar.outcome.orders
+                .filter((o) => o.status !== "failed")
+                .map((o) => (
+                  <PoweredBy key={o.platform} platform={o.platform} />
+                ))}
+            </span>
           </motion.div>
         )}
       </AnimatePresence>

@@ -51,7 +51,7 @@ if %errorlevel%==0 (
   echo The website is already running on port %FRONTEND_PORT%. Using it.
   goto :wait_for_servers
 )
-start "Forkcast website" /D "%CD%\web" cmd /k "node node_modules\next\dist\bin\next dev --port %FRONTEND_PORT%"
+start "Forkcast website" /D "%CD%\web" cmd /k "node node_modules\next\dist\bin\next dev --webpack --port %FRONTEND_PORT%"
 echo Started the website in the "Forkcast website" window.
 
 :wait_for_servers

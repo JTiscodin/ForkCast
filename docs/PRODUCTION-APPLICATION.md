@@ -22,7 +22,10 @@ learn from thumbs up/down, skips, ratings and past Swiggy orders.
 
 The user always places the order themselves: one tap on a card builds the Swiggy
 cart, shows the payable total from `get_food_cart`, address and payment
-(cash on delivery), and a second tap places it. Orders above ₹1000 are refused.
+(cash on delivery), and a second tap places it. If Swiggy's total has changed by more
+than ₹1 since that review, nothing is ordered and the user is asked to review again.
+Food carts of ₹1000 or more, Instamart carts under ₹99 and carts whose total can't be
+read are refused.
 A dry-run mode builds the real cart without ordering. The in-app chat assistant
 can search and explain, but has no order tool.
 
@@ -38,27 +41,32 @@ Browser (Next.js 16)  ──HTTPS──>  Forkcast API (FastAPI, Python)
                                     ├── Open-Meteo  (weather for the user's city; no user data sent)
                                     └── SQLite  (profiles, feedback, plans, dish profiles)
 ```
-- Tools used — Food: `get_addresses`, `search_restaurants`, `search_menu`,
-  `get_restaurant_menu`, `update_food_cart`, `get_food_cart`, `place_food_order`,
-  `track_food_order`, `get_food_orders`. Instamart: `search_products`,
-  `update_cart`, `get_cart`, `checkout`, `get_orders`.
-- Catalogue calls run in the nightly build (plus on-demand regenerate);
-  live menus are cached for 30 minutes. On HTTP 429 the client honours `Retry-After`
-  and retries once. In-band errors (`success:false`, `errorCodes`) are raised,
-  never swallowed.
+- Tools used — Food: `get_addresses`, `search_menu`, `get_restaurant_menu`,
+  `update_food_cart`, `get_food_cart`, `place_food_order`, `get_food_orders`.
+  Instamart: `search_products`, `update_cart`, `get_cart`, `checkout`, `get_orders`,
+  `your_go_to_items`.
+- The catalogue for an address is built once a day and cached for 24 hours, also across
+  restarts. A card's dish is checked for stock again when the user opens the app (at most
+  every 30 minutes per meal).
+- On HTTP 429 every call from the server stops until `Retry-After` has passed. Failed
+  reads are retried with exponential backoff (0.5 s to 8 s, at most 5 retries).
+  `place_food_order` and `checkout` are never retried: an unclear answer (timeout, HTTP 5xx)
+  is shown as "may have been placed" and closes the meal to a second order.
+- In-band errors (`success:false`, `errorCodes`) are raised, never swallowed.
+- Access tokens are refreshed in their last minute, every night, and once after a 401;
+  only then is the user asked to log in again.
 - Nothing is ordered without an explicit user tap; live mode needs a second
   confirmation to enable.
 
 ## 4. Redirect URIs
 - Development: `http://localhost:8765/callback`
-- Production: `https://forkcast-api.onrender.com/auth/swiggy/callback`
-  (the API on Render; the website is https://forkcast-tau-two.vercel.app).
-  **TODO:** the backend does not serve `/auth/swiggy/callback` yet; today's login catches the
-  redirect on `http://localhost:8765/callback` only.
+- Production: **TODO** — the exact HTTPS callback, once the API is hosted. The backend does
+  not serve a production callback yet; today's login catches the redirect on
+  `http://localhost:8765/callback` only.
 
 ## 5. Static egress IPs
-Not on Swiggy's current application form. The API runs on Render (Singapore region), whose
-outbound addresses are shared ranges published by Render; we can move to a dedicated IP if Swiggy asks.
+Not on Swiggy's current application form. **TODO:** none yet, because the API is not deployed;
+we can host it on a fixed IP if Swiggy asks.
 
 ## 6. Security contact
 vardanagarwal11@gmail.com
@@ -82,16 +90,16 @@ vardanagarwal11@gmail.com
   step shows the payable amount from the live cart before ordering.
 
 ## 8. Infrastructure
-- Backend: one Oracle Cloud "Always Free" VM (Ubuntu 24.04, India region) with a
-  reserved public IP. FastAPI under systemd, bound to localhost, behind Caddy
-  with automatic HTTPS. SQLite on the VM's disk.
-- Website: Vercel (Next.js). It talks only to the backend, never to Swiggy.
-- Secrets (Swiggy tokens, Gemini key, token-signing secret) live in the VM's
+- Hosting: **not deployed yet — will be hosted after production approval.** Today it runs on
+  the developers' own machines (`http://localhost`). **TODO:** host, region and address.
+- Backend: one FastAPI server with an SQLite database file.
+- Website: Next.js. It talks only to the backend, never to Swiggy.
+- Secrets (Swiggy tokens, Gemini key, token-signing secret) live in the server's
   `backend/.env`, outside git.
 - While the server holds a single Swiggy login, visitors from the internet
   cannot switch on Live ordering, never receive the account's street address,
   and their taste profile is never seeded from the account's order history.
-- Setup steps: `docs/DEPLOY.md`.
+- Setup steps for when it is hosted: `docs/DEPLOY.md`.
 
 ## 9. Terms acknowledgement
 - "Powered by Swiggy" / "Powered by Instamart" shown on every card, the order
@@ -109,19 +117,34 @@ Swiggy tokens server-side only, secrets out of git, account deletion.
 None (individual developer).
 
 ## 12. Expected traffic and scaling plan (optional)
-Per user per day: one nightly catalogue refresh (about 10–20 `search_restaurants` /
-`search_menu` calls, cached for the day) plus a few cart calls per order. Pilot:
-under 50 users, well under 2,000 MCP calls a day. `Retry-After` is honoured on 429;
-there is no polling and no background scraping.
+Calls per day (retries come on top, and only when a call fails):
+
+| What | Calls |
+|---|---|
+| Catalogue build, once a day per address and diet | at most 27 (veg) or 28 (non-veg): 24–25 `search_menu` (first page only) + 3 `get_restaurant_menu` |
+| Instamart add-ons, in the nightly build (searches are reused for 30 minutes) | at most 16 `search_products` |
+| Opening the app | one `search_menu` per card of a meal not ordered yet, at most every 30 minutes per meal |
+| One restaurant order | 5: two to show the real cart, three to place it |
+| One order with an Instamart add-on | 12 across both servers |
+
+Chat searches and card edits add a few calls each, only when the user asks.
+
+The prototype has one Swiggy login and one address, so its daily background work is at most
+71 calls (27 + 28 + 16) however many people use it. A pilot of 50 users, each with their own
+address and one diet, would be at most about 2,200 background calls a day (50 × 44), plus
+orders. **TODO:** expected orders per day.
+
+The nightly build (2 am IST) is the only scheduled job that searches Swiggy; there is no polling of
+`track_*` tools.
 
 ## How Forkcast follows the ground rules
 | Rule | What the app does |
 |---|---|
 | Don't hide Swiggy's brand | "Powered by Swiggy / Instamart" with official logos on every card, order summary and confirmation |
 | Don't misrepresent prices or availability | Card prices are Swiggy's; the amount to pay comes from the live cart before ordering; nutrition is labelled as an estimate |
-| No data beyond the APIs | Only documented MCP tools; menus cached for 30 minutes; no scraping |
+| No data beyond the APIs | Only documented MCP tools; the dish catalogue is cached for 24 hours, first page of each search only; no scraping |
 | No manipulating order flows or dark patterns | The user taps twice to order; the assistant has no ordering tool; no timers or pre-selected orders |
-| Don't bypass rate limits | One retry after `Retry-After`, otherwise the error is shown |
+| Don't bypass rate limits | All calls stop until `Retry-After` has passed; backoff and at most 5 retries on failed reads; orders are never retried |
 | User data | Stored data is listed in section 7; users can delete it all in the app |
 
 ## Known caveats

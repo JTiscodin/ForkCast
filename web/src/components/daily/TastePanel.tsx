@@ -22,7 +22,7 @@ const GROUPS: { title: string; hint: string; pick: (b: MemoryBullet) => boolean 
 function Strength({ weight }: { weight: number }) {
   const level = Math.min(3, Math.max(1, Math.ceil(Math.abs(weight) / 2)));
   return (
-    <span className="flex gap-0.5" aria-label={`Strength ${level} of 3`}>
+    <span className="flex gap-0.5" role="img" aria-label={`Strength ${level} of 3`}>
       {[1, 2, 3].map((n) => (
         <span key={n} className={cn("size-1.5 rounded-full", n <= level ? (weight < 0 ? "bg-warning" : "bg-rating") : "bg-border")} />
       ))}

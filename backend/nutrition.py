@@ -97,19 +97,67 @@ _T = {
     "sandwich":      (330, 11, 40, 14, 4, 2.0, 0.2, 0.1, 150, 750, 5),
     "dhokla":        (220, 8, 30, 7, 3, 1.5, 0, 0, 40, 650, 6),
     "tofu":          (180, 18, 4, 11, 1, 2.7, 0, 0, 350, 15, 1),
+    "dalia":         (240, 8, 42, 4, 7, 2.0, 0, 0, 40, 350, 2),
+    "puri":          (330, 6, 39, 17, 2, 2.0, 0, 0, 20, 300, 1),   # a plate of 3
 }
+
+_T["omlet"] = _T["omelet"] = _T["omelette"]
+
+# everyday foods people log at home, per cup / piece / slice / spoon. Matched only when they are the
+# whole name, so "egg" never becomes an Egg Roll and "tea" never an Iced Tea combo.
+_CHAI, _DRINK = (90, 3, 12, 3, 0, 0.1, 0.3, 0, 90, 35, 11), (130, 0, 33, 0, 0, 0, 0, 0, 5, 20, 32)
+_PLAIN = {
+    "egg":         (70, 6, 0, 5, 0, 0.9, 0.5, 1.0, 25, 70, 0),
+    "bread":       (75, 2.5, 14, 1, 1, 0.8, 0, 0, 30, 140, 1.5),
+    "toast":       (75, 2.5, 14, 1, 1, 0.8, 0, 0, 30, 140, 1.5),
+    "puri":        (100, 2, 13, 4.5, 0.6, 0.7, 0, 0, 7, 100, 0),     # one; the table row is a plate
+    "omelette":    _T["omelette"],
+    "biscuit":     (45, 0.7, 7, 1.6, 0.2, 0.3, 0, 0, 5, 40, 2),
+    "almond":      (70, 2.5, 2.5, 6, 1.5, 0.5, 0, 0, 30, 0, 0.5),    # ten of them
+    "banana":      (105, 1.3, 27, 0.4, 3, 0.3, 0, 0, 6, 1, 14),
+    "gulab jamun": (150, 2, 24, 5, 0, 0.3, 0.1, 0, 40, 40, 20),
+    "jalebi":      (150, 1, 27, 4, 0, 0.3, 0, 0, 10, 10, 20),
+    "ice cream":   (200, 4, 24, 10, 0, 0.1, 0.3, 0.1, 120, 70, 20),
+    "ghee":        (120, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0),
+    "butter":      (100, 0, 0, 11, 0, 0, 0, 0.2, 3, 90, 0),
+    "sugar":       (20, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5),
+    "papad":       (45, 2, 6, 1.5, 1, 0.8, 0, 0, 10, 300, 0),
+    "pickle":      (20, 0, 1, 2, 0.3, 0.3, 0, 0, 5, 400, 0),
+    "chutney":     (25, 0.5, 3, 1, 0.7, 0.4, 0, 0, 10, 150, 1),
+    "raita":       (100, 4, 8, 5, 0.5, 0.3, 0.4, 0.1, 150, 250, 6),
+    "water":       (0,) * 11,
+    "chai": _CHAI, "tea": _CHAI, "coffee": _CHAI, "juice": _DRINK, "soft drink": _DRINK, "coke": _DRINK,
+    "nimbu pani": _DRINK, "soup": (110, 4, 14, 4, 2, 1.0, 0, 0, 30, 600, 4),
+    "chicken": _T["chicken curry"], "mutton": _T["mutton curry"], "fish": _T["fish curry"],
+    **dict.fromkeys(("apple", "orange", "mango", "guava", "papaya", "watermelon", "grapes", "pomegranate"),
+                    _T["fruit"]),
+}
+_FILL = {"plain", "hot", "fresh", "masala", "brown", "white", "toasted", "roasted", "soaked",
+         "boondi", "small", "large", "farm", "robusta", "ml", "gm", "g", "box", "pc", "pcs", "pack", "piece"}
+# what one person has of these when a menu or an Instamart pack sells them ("Eggs 6pc" is two eggs)
+_PLATE_OF = {"egg": 2, "bread": 2, "toast": 2, "gulab jamun": 2, "jalebi": 2, "puri": 3}
 
 # Indian-menu spelling variants -> canonical word, applied before matching
 _SYNONYMS = {"biriyani": "biryani", "briyani": "biryani", "panner": "paneer", "chana": "chole",
              "channa": "chole", "chapati": "roti", "chapathi": "roti", "phulka": "roti",
+             "doodh": "milk", "ande": "egg", "idly": "idli",
+             "wada": "vada", "vadapav": "vada pav", "daliya": "dalia", "pulav": "pulao", "boil": "boiled",
+             "chhole": "chole", "choley": "chole", "kulche": "kulcha", "pavbhaji": "pav mix veg",
+             "kadai": "kadhai", "karahi": "kadhai", "sambhar": "sambar",
+             "chaach": "chaas", "chach": "chaas", "chhachh": "chaas", "buttermilk": "chaas",
+             "achar": "pickle", "achaar": "pickle", "golgappa": "chaat", "golgappe": "chaat", "panipuri": "chaat",
+             "badam": "almond", "kela": "banana", "seb": "apple",
              "dahi": "curd", "yogurt": "curd", "yoghurt": "curd", "daal": "dal", "dhal": "dal",
              "makhni": "makhani", "murg": "chicken", "murgh": "chicken", "gosht": "mutton",
              "anda": "egg", "chawal": "rice", "subzi": "mix veg", "sabzi": "mix veg",
-             "bhaji": "mix veg", "khichri": "khichdi", "parantha": "paratha", "poori": "bhature",
-             "biriani": "biryani"}
+             "sabji": "mix veg", "bhaji": "mix veg", "khichri": "khichdi", "parantha": "paratha", "poori": "puri",
+             "bhatura": "bhature", "biriani": "biryani"}
+# "2 rotis", "eggs": a plural is the same food. Only words we know, so "oats" and "chaas" stay whole
+_KNOWN = {w for k in (*_T, *_PLAIN, *_SYNONYMS, *_SYNONYMS.values()) for w in k.split()}
 # whole-dish aliases; before fuzzy match so "makhani" can't drift to "makhana"
 _PHRASES = (("chicken makhani", "butter chicken"), ("paneer makhani", "paneer butter masala"),
-            ("chole bhature", "chole"))
+            ("pani puri", "chaat"), ("sev puri", "chaat"), ("curd puri", "chaat"),
+            ("bhel puri", "chaat"), ("aloo puri", "mix veg puri"), ("puri aloo", "puri mix veg"))
 
 # fallback by dish_kind when nothing matches and Gemini is unavailable
 _KIND_DEFAULT = {"meal": (450, 14, 60, 17, 5, 2.5, 0.2, 0.1, 80, 800, 4),
@@ -126,18 +174,47 @@ def _vec(t):
 
 
 def _canon_text(name):
-    words = re.sub(r"[^a-z ]", " ", (name or "").lower()).split()
+    t = re.sub(r"\b65\b", " sixtyfive ", (name or "").lower())   # part of the dish: "Gobi 65" is not any gobi
+    words = re.sub(r"[^a-z ]", " ", t).split()
+    words = [w[:-1] if w[-1] == "s" and w not in _KNOWN and w[:-1] in _KNOWN else w for w in words]
     t = " ".join(_SYNONYMS.get(w, w) for w in words)
     for a, b in _PHRASES:
         t = t.replace(a, b)
     return t
 
 
+_CURRIES = {"dal makhani", "dal tadka", "dal", "rajma", "chole", "kadhi", "sambar", "rasam", "mix veg", "aloo gobi",
+            "paneer butter masala", "palak paneer", "butter chicken", "chicken curry", "fish curry", "egg curry",
+            "mutton curry", "prawn curry"}
+_STAPLES = {"rice", "roti", "naan", "puri", "bhature", "kulcha", "idli"}
+
+
+def _table_match(n):
+    """Longest table dish written out in the name as whole words: "dal" is not in "dalia"."""
+    return next((c for c in _CANON if f" {c} " in f" {n} "), None)
+
+
+def _combo(n):
+    """'dal chawal', 'roti sabzi', 'idli sambar' -> every part; None unless a curry meets a staple."""
+    found = []
+    while c := _table_match(n):
+        n = f" {n} ".replace(f" {c} ", " | ", 1)
+        # "dal tadka, yellow dal" is one dal, "rice idli" is one idli
+        if c not in found and not (c == "dal" and any(f.startswith("dal ") for f in found)):
+            found.append(c)
+    if "idli" in found and "rice" in found:
+        found.remove("rice")
+    if not _CURRIES & set(found) or not _STAPLES & set(found) or "khichdi" in found:
+        return None
+    return found if len(found) < 4 else ["thali"]
+
+
 def retrieve(text, threshold=0.75):
     """Best canonical dish for a name that didn't substring-match, or None.
 
     Per canonical: share of its words found in the name, where a word counts if a
-    name word is a close spelling (difflib >= 0.8, catches 'biriani', 'tadkaa').
+    name word is a close spelling (an unknown word, same first letter, difflib > 0.8: 'dossa',
+    'tadkaa'; but 'ice' is not 'rice', 'classic' not 'lassi', 'button' not 'mutton').
     Every canonical word must be (fuzzily) present, so 'chicken' alone never
     pulls 'chicken biryani'.
     """
@@ -147,7 +224,8 @@ def retrieve(text, threshold=0.75):
     best, best_s = None, 0.0
     for c in _CANON:
         cw = c.split()
-        hits = sum(1 for w in cw if any(difflib.SequenceMatcher(None, w, x).ratio() >= 0.8 for x in words))
+        hits = sum(1 for w in cw if any(w == x or x not in _KNOWN and w[0] == x[0]
+                                        and difflib.SequenceMatcher(None, w, x).ratio() > 0.8 for x in words))
         s = hits / len(cw)
         # prefer the more specific (longer) canonical on ties
         if s >= threshold and (s > best_s or (s == best_s and len(c) > len(best or ""))):
@@ -159,12 +237,29 @@ def retrieve(text, threshold=0.75):
 # 1,014 Indian recipes, per standard serving. Converted to data/indb.csv; no B12 column.
 _INDB_PATH = pathlib.Path(__file__).parent / "data" / "indb.csv"
 _STOP = {"with", "and", "of", "the", "a", "in", "style", "recipe", "home", "made"}
-_PIECE_UNITS = {"idli", "dosa", "piece", "pieces", "roti", "chapati", "paratha", "puri", "poori",
-                "vada", "samosa", "kachori", "slice", "bhatura", "naan", "kulcha", "pav", "laddu", "cutlet"}
+_PIECE_UNITS = {"idli", "dosa", "piece", "pieces", "roti", "chapati", "paratha", "parantha", "puri", "poori", "egg",
+                "vada", "samosa", "kachori", "slice", "bhatura", "naan", "kulcha", "pav", "laddu", "ladoo", "cutlet",
+                "dhokla", "cheela", "kabab", "kebab", "pakora"}
+# on a menu these come with (or next to) the dish: "Paneer Masala with Naan" is not 1 naan
+_SIDES = {"roti", "naan", "sambar", "lassi", "lemonade"}
 
 
 def _words(text):
     return set(_canon_text(text).split()) - _STOP
+
+
+def _fix_soup(v):
+    """INDB soups list the macros of the whole pot against the kcal of one bowl (35 g protein, 68 kcal)."""
+    energy = 4 * (v["protein"] + v["carbs"]) + 9 * v["fat"]
+    if energy > 1.3 * v["kcal"]:
+        for k in ("protein", "carbs", "fat"):
+            v[k] *= v["kcal"] / energy
+
+
+def _one_serving(v):
+    """False for INDB rows that are a whole bird, cake or pot, or that count all the oil in the frying
+    pan (one poori = 97 g fat, 921 kcal): lots of fat next to hardly any protein."""
+    return v["kcal"] <= 1200 and not (v["fat"] > 40 and v["fat"] > 8 * v["protein"])
 
 
 def _load_indb():
@@ -176,6 +271,7 @@ def _load_indb():
                 if not vals.get("kcal"):
                     continue   # rows the source left without serving data
                 vals.setdefault("b12", 0.0)
+                _fix_soup(vals)
                 name = r["food_name"]
                 main = re.sub(r"\(.*?\)", " ", name)
                 for alias in [main] + re.findall(r"\((.*?)\)", name):
@@ -197,31 +293,50 @@ def _indb_match(name):
     if _INDB is None:
         _INDB = _load_indb()
     dish = _words(name)
-    best = max((e for e in _INDB if e[0] <= dish), key=lambda e: len(e[0]), default=None)
+    best = max((e for e in _INDB if e[0] <= dish and _one_serving(e[2])), key=lambda e: len(e[0]), default=None)
     return best
+
+
+def _count(name):
+    m = (re.search(r"(\d+)\s*(?:pcs|pc|pieces|nos|no|pav|piece)\b", name.lower())
+         or re.search(r"pack of\s*(\d+)", name.lower()) or re.search(r"\((\d+)\)", name))
+    return max(1, min(int(m.group(1)), 12)) if m else None
 
 
 def _pieces(name, unit):
     """Per-piece INDB rows ("1 idli") scale by the count in the menu name ("Idli (4 Pcs)")."""
-    if unit not in _PIECE_UNITS:
-        return 1
-    m = re.search(r"(\d+)\s*(?:pcs|pc|pieces|nos|no|pav|piece)\b", name.lower()) or re.search(r"\((\d+)\)", name)
-    return max(1, min(int(m.group(1)), 12)) if m else 1   # sides carry their own quantity
+    return _count(name) or 1 if unit in _PIECE_UNITS else 1   # sides carry their own quantity
 
 
-def lookup(conn, name, kind="meal", llm=True):
-    """Per-serving nutrients for a dish name -> {nutrients, source, confidence}."""
+def _one_piece(name, m):
+    """A menu's "Podi Idli" or "Fish Tikka" is a plate, not INDB's one 34 kcal piece. A roti is sold singly."""
+    return m[2]["kcal"] < 100 and m[3] in _PIECE_UNITS - {"chapati", "roti", "egg"} and not _count(name)
+
+
+def lookup(conn, name, kind="meal", llm=True, menu=False):
+    """Per-serving nutrients for a dish name -> {nutrients, source, confidence}. menu=True: a restaurant's plate."""
+    n = _canon_text(name)
+    plain = " ".join(w for w in n.split() if w not in _FILL)
+    if plain in _PLAIN:
+        k = _PLATE_OF.get(plain, 1) if menu else 1
+        return {"nutrients": {key: v * k for key, v in _vec(_PLAIN[plain]).items()}, "source": "ifct",
+                "confidence": 0.7, "canonical": plain}
+    c = "thali" if "thali" in n.split() else _table_match(n)   # a thali is more than the roti it lists
+    parts = _combo(n) if c != "thali" else None
+    if parts:
+        # "Idli Sambar (1 Pc)": the table row is a plate of 4 idli
+        k = {"idli": min(_count(name) or 4, 4) / 4}
+        return {"nutrients": add(*[{key: v * k.get(x, 1) for key, v in _vec(_T[x]).items()} for x in parts]),
+                "source": "ifct", "confidence": 0.6, "canonical": " + ".join(parts)}
     m = _indb_match(name)
-    if m:
+    if m and not (c == "thali" or c and m[0] <= _SIDES and not m[0] & set(c.split())
+                  or menu and _one_piece(name, m)):
         k = _pieces(name, m[3])
         # shortcut: INDB is a home serving; restaurant portions run larger, upgrade with a per-kind factor
         return {"nutrients": {key: round(v * k, 2) for key, v in m[2].items()}, "source": "indb",
                 "confidence": 0.8, "canonical": m[1].lower()}
-    n = _canon_text(name)
-    for c in _CANON:
-        if c in n:
-            return {"nutrients": _vec(_T[c]), "source": "ifct", "confidence": 0.7,
-                    "canonical": c}
+    if c:
+        return {"nutrients": _vec(_T[c]), "source": "ifct", "confidence": 0.7, "canonical": c}
     c = retrieve(n)
     if c:
         return {"nutrients": _vec(_T[c]), "source": "ifct", "confidence": 0.55,
@@ -255,7 +370,9 @@ def _llm_estimate(name):
     m = re.search(r"\{.*\}", txt or "", re.S)
     try:
         d = json.loads(m.group(0)) if m else None
-        return {k: float(d[k]) for k in KEYS} if d else None
+        est = {k: float(d[k]) for k in KEYS} if d else None
+        # cached for everyone: a negative, NaN or 9,000 kcal "serving" must not get in
+        return est if est and est["kcal"] <= 2500 and all(0 <= v < 1e5 for v in est.values()) else None
     except (ValueError, KeyError, TypeError):
         return None
 

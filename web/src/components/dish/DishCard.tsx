@@ -9,7 +9,8 @@ export function DietMarker({ veg }: { veg: boolean }) {
       width={14}
       height={14}
       viewBox="0 0 14 14"
-      aria-hidden
+      role="img"
+      aria-label={veg ? "Veg" : "Non-veg"}
       className="shrink-0"
     >
       <rect

@@ -26,6 +26,7 @@ import json
 import base64
 import hashlib
 import secrets
+import threading
 import time
 import webbrowser
 import urllib.parse
@@ -196,7 +197,7 @@ def run(on_url=None):
         "client_id": client_id,
         "code_verifier": verifier,
         "resource": RESOURCE,
-    }, form=True)
+    }, form=True)   # the docs say JSON, but form is what live sign-in has worked with (last: 2026-12-16)
 
     access = tok.get("access_token")
     refresh = tok.get("refresh_token", "")
@@ -221,12 +222,29 @@ def run(on_url=None):
     return access
 
 
-def refresh():
+_REFRESH_LOCK = threading.Lock()
+
+
+def refresh(stale=None):
     """Swap SWIGGY_REFRESH_TOKEN for a new access token (no browser).
+
+    stale: the token the caller is replacing. Swiggy rotates the refresh token, so when two
+    requests hit a 401 together the second takes the token the first one just got.
 
     Returns the new access token, or None when no refresh token / client id is
     saved or the server refuses — the caller then falls back to a full login.
+    Demo mode never talks to Swiggy.
     """
+    if os.environ.get("SWIGGY_MODE", "mock").lower() != "mcp":
+        return None
+    with _REFRESH_LOCK:
+        current = os.environ.get("SWIGGY_MCP_TOKEN")
+        if stale and current and current != stale:
+            return current
+        return _refresh()
+
+
+def _refresh():
     rt = os.environ.get("SWIGGY_REFRESH_TOKEN")
     client_id = os.environ.get("SWIGGY_CLIENT_ID")
     if not rt or not client_id:

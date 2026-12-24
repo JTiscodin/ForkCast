@@ -382,7 +382,7 @@ a Gemini key the app still runs on keyword rules.
 Food: `get_addresses`, `search_restaurants`, `search_menu`, `get_restaurant_menu`,
 `update_food_cart`, `get_food_cart`, `place_food_order`, `track_food_order`,
 `get_food_orders`. Instamart: `search_products`, `update_cart`, `get_cart`, `checkout`,
-`get_orders`. Menus are cached for 30 minutes (`CATALOG_TTL_S`), `Retry-After` is honoured on HTTP 429, and
+`get_orders`. The dish catalogue is cached for 24 hours (`CATALOG_TTL_S`), `Retry-After` is honoured on HTTP 429, and
 errors Swiggy returns inside a successful response are raised, not ignored.
 
 ---
@@ -481,7 +481,7 @@ Settings live in `backend/.env` (never committed; see `backend/.env.example`).
 | `FORKCAST_ALLOW_LIVE` | `1` lets visitors from the internet switch on Live ordering. Leave unset while the server holds one shared Swiggy login. |
 | `DAILY_NIGHTLY_HOUR` | Hour the nightly job runs (default 2). |
 | `DAILY_SCHEDULER` | `0` turns off the nightly job and the reminder loop (the tests do this). Default `1`. |
-| `CATALOG_TTL_S` | Seconds a live catalogue or restaurant menu is reused before a refetch (default 1800). |
+| `CATALOG_TTL_S` | Seconds a live catalogue is reused before a refetch (default 86400). Single restaurant menus and Instamart searches are reused for 30 minutes. |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push keys. If unset, generated once into `backend/.vapid.json`. |
 | `HF_TOKEN` / `HF_BACKUP_REPO` | Turn on SQLite backup to a private Hugging Face dataset. Both are needed. |
 | `HF_BACKUP_MINUTES` | Backup interval (default 15). |
@@ -547,7 +547,7 @@ SQLite; schema in `backend/db.py`.
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q      # 293+ tests
+cd backend && python -m pytest -q      # 394+ tests
 cd web && npx tsc --noEmit -p .        # type check
 ```
 

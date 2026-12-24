@@ -39,20 +39,18 @@ DESCRIPTION_ENRICH = os.environ.get("DESCRIPTION_ENRICH", "1") == "1"
 DESCRIPTION_MAX_RESTAURANTS = int(os.environ.get("DESCRIPTION_MAX_RESTAURANTS", "3"))
 DESCRIPTION_PAGES = int(os.environ.get("DESCRIPTION_PAGES", "1"))
 
-# How many search_menu pages to pull per meal-seed query. The first page alone
-# left the optimizer staring at ~5 dishes per meal and recycling them across
-# 30 days; a second page (following the response's nextOffset) roughly doubles
-# the pool for one extra ~0.7s round-trip per query.
+# How many search_menu pages to pull per meal-seed query. One: Swiggy revokes
+# credentials for bulk catalogue export, and a second page doubles every build.
+# A bigger pool comes from distinct seeds, not deeper pages.
 SEARCH_WORKERS = int(os.environ.get("SEARCH_WORKERS", "2"))   # parallel Swiggy searches (4 got rate-limited); 1 = one by one
-SEARCH_PAGES = int(os.environ.get("SEARCH_PAGES", "2"))
+SEARCH_PAGES = int(os.environ.get("SEARCH_PAGES", "1"))
+GIVE_UP_AFTER = 3   # failed searches in one build: Swiggy is down or refusing us, so stop asking
 
 # Query seeds per meal slot — drives the live search_menu fan-out to build a pool.
-# The pool used to be too small to plan a month without repeats: 3 seeds per slot,
-# one page each, left the optimizer ~5 dishes per meal. More seeds plus a second
-# page (SEARCH_PAGES) widen the pool enough that the optimizer can rotate a whole
-# month of meals without cycling. The cost is linear: every extra seed or page is
-# one sequential ~0.7s network round-trip to Swiggy, so a bigger pool means a
-# slower first plan build.
+# The pool used to be too small to plan a month without repeats: 3 seeds per slot
+# left the optimizer ~5 dishes per meal, so each slot has at least five. Every
+# distinct seed is one search per build (a seed listed under two slots is searched
+# once), so add one only for food the others don't already find.
 #
 # NOTE on desserts: no seed names a sweet on purpose. Sweets arrive as
 # COLLATERAL of the broad seeds ("thali"/"combo" menus are the highest-density
@@ -75,9 +73,10 @@ SLOT_QUERIES = {
 # because the optimizer can only choose from what was fetched. Diet preference
 # has to steer the SEARCH, not just filter the results.
 NONVEG_QUERIES = {
-    "breakfast": ["egg", "omelette", "egg roll"],
-    "lunch": ["chicken", "chicken biryani", "fish", "mutton biryani"],
-    "dinner": ["chicken curry", "mutton", "egg curry", "fish curry"],
+    # "biryani" above already finds chicken/mutton biryani, "egg" egg rolls, "fish" fish curry
+    "breakfast": ["egg", "omelette"],
+    "lunch": ["chicken", "fish"],
+    "dinner": ["chicken curry", "mutton", "egg curry"],
 }
 
 # Jain seeds for the veg pool. Restaurant gravies hide onion/garlic that a name
@@ -85,13 +84,13 @@ NONVEG_QUERIES = {
 JAIN_QUERIES = {
     "breakfast": ["jain"],
     "lunch": ["jain thali"],
-    "dinner": ["jain dal", "jain paneer", "jain combo", "jain khichdi", "jain pav bhaji"],
+    "dinner": ["jain dal", "jain paneer", "jain khichdi", "jain pav bhaji"],
 }
 
 # High-protein seeds, layered in when the user mentions protein. Kept separate
 # so a plain non-veg request doesn't drag in protein-bowl noise.
 PROTEIN_QUERIES = {
-    "veg": ["paneer tikka", "soya chaap", "rajma", "chole"],
+    "veg": ["paneer tikka", "soya chaap"],   # rajma and chole are base seeds
     "nonveg": ["grilled chicken", "chicken tikka", "egg bhurji"],
 }
 
@@ -110,6 +109,7 @@ class CatalogFetcher:
         self.mode = mode
         self.mcp = mcp_client
         self.address_id = address_id
+        self.incomplete = False   # the last live build gave up part-way: don't keep its pool all day
 
     def fetch(self, area=None, cuisines=None, veg_only=False, max_price=None,
               address_id=None, high_protein=False):
@@ -141,8 +141,7 @@ class CatalogFetcher:
         if not address_id:
             address_id = self._resolve_address()
         seen = {}
-        errors = 0
-        attempts = 0
+        failed = []   # queries Swiggy didn't answer
 
         # Build the seed set for this user's diet before fetching anything.
         seeds = {m: list(q) for m, q in SLOT_QUERIES.items()}
@@ -163,17 +162,22 @@ class CatalogFetcher:
         # order, so the pool is the same as a one-by-one fetch.
         # Accompaniments (breads/rice for curries) ride along with one page each,
         # tagged "dinner" only as a placeholder: they are picked by COURSE.
-        jobs = [(m, q, SEARCH_PAGES) for m, queries in seeds.items() for q in queries]
-        jobs += [("dinner", q, 1) for q in ACCOMPANIMENT_QUERIES]
+        jobs = {}   # query -> (slot, pages): the same query under two slots is one search
+        for m, queries in seeds.items():
+            for q in queries:
+                jobs.setdefault(q, (m, SEARCH_PAGES))
+        for q in ACCOMPANIMENT_QUERIES:
+            jobs.setdefault(q, ("dinner", 1))
+
+        def search(q):
+            # a failed search is not asked again here: the client already retried it as the docs allow
+            if len(failed) >= GIVE_UP_AFTER:
+                return []
+            return self._search(address_id, q, veg_only, pages=jobs[q][1], failed=failed)
         with ThreadPoolExecutor(max_workers=SEARCH_WORKERS) as pool:
-            results = list(pool.map(lambda j: self._search(address_id, j[1], veg_only, pages=j[2]), jobs))
-        # a search Swiggy rate-limited is asked again, one at a time, instead of being lost
-        results = [r or self._search(address_id, j[1], veg_only, pages=j[2]) for j, r in zip(jobs, results)]
-        for (meal_type, _q, _pages), items in zip(jobs, results):
-            attempts += 1
-            if not items:
-                errors += 1   # every page of this query failed; the rest still build the pool
-                continue
+            results = list(pool.map(search, jobs))
+        self.incomplete = len(failed) >= GIVE_UP_AFTER
+        for (meal_type, _pages), items in zip(jobs.values(), results):
             for item in items:
                 dish = self._map_item(item, meal_type)
                 if dish and dish.dish_id not in seen:
@@ -191,18 +195,19 @@ class CatalogFetcher:
         if not seen:
             raise RuntimeError(
                 f"Swiggy catalog fetch returned nothing "
-                f"({errors}/{attempts} queries failed). Check token/network.")
-        if errors:
-            print(f"[catalog] built {len(seen)} dishes; {errors}/{attempts} queries failed")
+                f"({len(failed)}/{len(jobs)} queries failed). Check token/network.")
+        if failed:
+            print(f"[catalog] built {len(seen)} dishes; {len(failed)}/{len(jobs)} queries failed"
+                  + (", gave up on the rest" if self.incomplete else ""))
         return list(seen.values())
 
-    def _search(self, address_id, query, veg_only, pages):
+    def _search(self, address_id, query, veg_only, pages, failed=None):
         """Run one search_menu query, following nextOffset for up to `pages` calls.
 
         Returns the merged list of raw items. A single slow/failed Swiggy call
         must NOT abort the whole plan: each page is wrapped in its own
         try/except, so a failed page keeps whatever items earlier pages already
-        collected and simply stops paginating.
+        collected and simply stops paginating. `failed` collects such queries.
         """
         items = []
         offset = None
@@ -222,6 +227,8 @@ class CatalogFetcher:
                 if getattr(e, "expired", False):
                     raise
                 print(f"[catalog] search_menu '{query}' failed: {type(e).__name__}: {e}")
+                if failed is not None:
+                    failed.append(query)
                 break
             items.extend(_iter_items(resp))
             next_offset = resp.get("nextOffset") if isinstance(resp, dict) else None

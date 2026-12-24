@@ -84,8 +84,8 @@ export interface TodayView {
 }
 
 export interface OrderOutcome {
-  mode: "live" | "dry_run";
-  orders: { platform: string; order_id: string | null; status: string; amount: number; eta_min: number | null;
+  mode: "live" | "dry_run" | "preview";
+  orders: { platform: CardItem["source"]; order_id: string | null; status: string; amount: number; eta_min: number | null;
     error: string | null; fallback_url: string | null }[];
 }
 

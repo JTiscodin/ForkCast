@@ -18,11 +18,12 @@ restaurants sell at a markup or not at all. Instamart covers those at
 grocery prices. Cart + checkout are used by the daily order flow (daily.py),
 which honours the dry-run setting before calling checkout.
 """
-from swiggy_mcp import SwiggyMCPClient, SwiggyMCPError, SWIGGY_MCP_URL
+from swiggy_mcp import SwiggyMCPClient, SwiggyMCPError, SWIGGY_MCP_URL, money
 from types import SimpleNamespace
 import os
 
 INSTAMART_URL = os.environ.get("SWIGGY_IM_MCP_URL", "https://mcp.swiggy.com/im")
+MIN_ORDER = 99   # ₹, Swiggy's Instamart minimum
 
 
 class InstamartClient(SwiggyMCPClient):
@@ -38,7 +39,7 @@ class InstamartClient(SwiggyMCPClient):
             raise SwiggyMCPError(
                 "No OAuth token. Link Swiggy account and set SWIGGY_MCP_TOKEN.")
         from swiggy_mcp import token_expired
-        if token_expired(self.token):
+        if token_expired(self.token) and not self._renew():
             raise SwiggyMCPError("JWT has expired", expired=True)
         self._id = 0
         self.timeout = timeout
@@ -65,6 +66,20 @@ class InstamartClient(SwiggyMCPClient):
 
     def your_go_to_items(self, address_id):
         return self.call("your_go_to_items", {"addressId": address_id})
+
+
+def payable(cart, cart_only=False):
+    """What Swiggy will charge for a get_cart answer. Raises when it can't be read or is under the minimum order
+    (cart_only: allowed, the user can still add to that cart in the Swiggy app)."""
+    data = cart.get("data") or cart
+    total = money(((data.get("billBreakdown") or {}).get("toPay") or {}).get("value"))
+    if total is None:
+        total = money(data.get("cartTotalAmount"))
+    if total is None:
+        raise ValueError("Instamart didn't return a total for this cart, so nothing was ordered")
+    if total < MIN_ORDER and not cart_only:
+        raise ValueError(f"Instamart needs a cart of at least ₹{MIN_ORDER}; this one is ₹{total:g}")
+    return total
 
 
 # ---- catalog-facing normalization -------------------------------------------

@@ -18,6 +18,7 @@ import sqlite3
 import threading
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -25,6 +26,8 @@ from zoneinfo import ZoneInfo
 import dish_profile
 import nutrition
 import taste_profile as tp
+from instamart import payable
+from swiggy_mcp import SwiggyMCPError
 
 _BUILD_LOCK = threading.RLock()   # re-entrant: today() holds it while calling build_day
 
@@ -423,6 +426,8 @@ def nutrition_state(conn, user_id, profile, day):
     week_rows = _logs(conn, user_id, day - timedelta(days=6), day)
     by_day = {}
     for r in week_rows:
+        if not _j(r["items"], []):
+            continue   # "Skipped" says nothing about the rest of that day
         by_day.setdefault(r["date"], []).append(_j(r["nutrients"], {}))
     # unlogged days are unknown, not zero: average over logged days only
     week_avg = {k: round(sum(nutrition.add(*v)[k] for v in by_day.values()) / len(by_day), 1)
@@ -493,10 +498,11 @@ def _total(items):
 def _card_nutrition(conn, items, llm=True):
     """-> (nutrients, min confidence, sources) for a card, quantity-scaled."""
     def look(i):   # raw name keeps the piece count; the profiled standard name rescues odd menu names
-        r = nutrition.lookup(conn, i["name"], i.get("kind", "meal"), llm=False)
+        r = nutrition.lookup(conn, i["name"], i.get("kind", "meal"), llm=False, menu=True)
         if r["source"] == "default" and i.get("canonical"):
-            r = nutrition.lookup(conn, i["canonical"], i.get("kind", "meal"), llm=False)
-        return r if r["source"] != "default" or not llm else nutrition.lookup(conn, i["name"], i.get("kind", "meal"))
+            r = nutrition.lookup(conn, i["canonical"], i.get("kind", "meal"), llm=False, menu=True)
+        return (r if r["source"] != "default" or not llm
+                else nutrition.lookup(conn, i["name"], i.get("kind", "meal"), menu=True))
     looks = [(look(i), _qty(i)) for i in items]
     nut = nutrition.add(*[{k: v * q for k, v in l["nutrients"].items()} for l, q in looks])
     return nut, min(l["confidence"] for l, _ in looks), sorted({l["source"] for l, _ in looks})
@@ -534,11 +540,19 @@ GRAVY_WORDS = ("rajma", "chole", "chhole", "chana", "dal", "masala", "curry", "g
                "kadai", "kadhai", "paneer", "sabzi", "biryani", "kofta", "korma", "manchurian", "sambar")
 
 
-_ALLERGY_ALIASES = {"tree nut": "tree_nut", "tree nuts": "tree_nut", "nuts": "tree_nut", "nut": "tree_nut",
+_ALLERGY_ALIASES = {"tree nut": "tree_nut", "tree nuts": "tree_nut", "dry fruits": "tree_nut",
                     "cashew": "tree_nut", "cashews": "tree_nut", "almond": "tree_nut", "almonds": "tree_nut",
                     "peanuts": "peanut", "groundnut": "peanut", "milk": "dairy", "lactose": "dairy",
                     "wheat": "gluten", "prawn": "shellfish", "prawns": "shellfish", "shrimp": "shellfish",
                     "eggs": "egg", "soya": "soy"}
+# everyday words that cover more than one allergen: hide both, since we can't tell which was meant
+_ALLERGY_GROUPS = {"nut": ("tree_nut", "peanut"), "nuts": ("tree_nut", "peanut"),
+                   "seafood": ("fish", "shellfish"), "sea food": ("fish", "shellfish")}
+
+
+def _allergy_keys(name):
+    """Allergen names (dish_profile.ALLERGENS) behind what the user typed."""
+    return _ALLERGY_GROUPS.get(name) or (_ALLERGY_ALIASES.get(name, name.replace(" ", "_")),)
 
 
 # Name words that mean an allergen is in the food. Used for anything without a dish
@@ -562,8 +576,9 @@ ALLERGEN_WORDS = {
                "frankie", "toast", "rusk", "biscuit", "cookie", "cake", "pancake", "pastry", "puff"),
     "egg": ("egg", "omelette", "omelet", "anda"),
     "soy": ("soy", "tofu", "edamame"),
-    "fish": ("fish", "surmai", "pomfret", "rohu", "tuna", "salmon", "machli", "machhi", "macher", "meen"),
-    "shellfish": ("prawn", "shrimp", "jhinga", "crab", "lobster"),
+    "fish": ("fish", "surmai", "pomfret", "rohu", "tuna", "salmon", "machli", "machhi", "macher", "meen",
+             "bangda", "hilsa", "ilish", "seafood", "sea food"),
+    "shellfish": ("prawn", "shrimp", "jhinga", "crab", "lobster", "squid", "calamari", "seafood", "sea food"),
     "sesame": ("sesame", "til", "tahini", "gajak", "revdi", "rewri"),
 }
 _ANIMAL = ALLERGEN_WORDS["dairy"] + ("honey",)   # vegan: no dairy or honey (egg and meat go by _im_safe)
@@ -572,8 +587,8 @@ _ANIMAL = ALLERGEN_WORDS["dairy"] + ("honey",)   # vegan: no dairy or honey (egg
 def _name_allergen(name, allergies):
     """The user's allergy that this product NAME points to, or None."""
     for a in allergies:
-        key = _ALLERGY_ALIASES.get(a["name"], a["name"].replace(" ", "_"))
-        if _has(name or "", ALLERGEN_WORDS.get(key, ())) or a["name"].lower() in (name or "").lower():
+        words = [w for key in _allergy_keys(a["name"]) for w in ALLERGEN_WORDS.get(key, ())]
+        if _has(name or "", words) or a["name"].lower() in (name or "").lower():
             return a["name"]
     return None
 
@@ -585,10 +600,10 @@ def _allergy_check(items, allergies):
     """
     notes = []
     for a in allergies:
-        want = _ALLERGY_ALIASES.get(a["name"], a["name"].replace(" ", "_"))
+        want = _allergy_keys(a["name"])
         for i in items:
             for x in i.get("allergens") or ():
-                if x["name"] == want:
+                if x["name"] in want:
                     if x["how"] == "core" or i["source"] == "instamart":   # packaged food can't be altered
                         return a["name"], None
                     notes.append(f"No {a['name']} please, {'severe ' if a['severe'] else ''}allergy")
@@ -1011,11 +1026,16 @@ def _build_day(conn, user_id, day, dishes_fn, im_fn, slots=None):
     used, used_names = _used_today(conn, user_id, day, exclude_slots=slots or profile["slots"])
     addon_cache = {}
     severe = [a["name"] for a in profile["allergies"] if a["severe"]]
+    # "Not today" means gone for the day, not just ranked lower (ts is UTC, `day` is India's)
+    not_today = {("dish", r["key"]) for r in conn.execute(
+        "SELECT key FROM feedback_event WHERE user_id=? AND type='not_today' AND dimension='dish' "
+        "AND date(ts, '+330 minutes')=?", (user_id, day.isoformat()))}
     built = []   # (slot, menu_card rows, excluded_card rows)
     for slot in slots or profile["slots"]:
         if _ordered(conn, user_id, day, slot):
             continue   # never replace a slot the user already ordered
         ctx = context(conn, user_id, profile, day)
+        ctx["blocks"] = ctx["blocks"] | not_today
         drafts = candidates(slot, day, profile, dishes_fn, im_fn, conn)
         kept, excluded = filter_and_score(conn, user_id, profile, day, slot, drafts, ctx)
         picks = assign_roles(kept, used, used_names)
@@ -1037,7 +1057,7 @@ def _build_day(conn, user_id, day, dishes_fn, im_fn, slots=None):
                 items.append(add)
                 reasons.append(add["addon_reason"])
             if c["over_cap"]:
-                reasons.append(f"Above today's soft cap of Rs {ctx['cap']:.0f}")
+                reasons.append(f"Above today's soft cap of ₹{ctx['cap']:.0f}")
             if items[0].get("note"):
                 reasons.append(f"We'll ask the restaurant: {items[0]['note']}")
             elif severe and items[0].get("allergens") is None:   # unprofiled: can't tell, so ask
@@ -1091,6 +1111,13 @@ def _ordered(conn, user_id, day, slot, statuses=("placed", "dry_run", "unknown")
         (user_id, day.isoformat(), slot, *statuses)).fetchone() is not None
 
 
+def drop_card(conn, card):
+    """Take a rejected card off a meal that already has an order or cart (such a meal is never rebuilt)."""
+    with _ORDER_LOCK, conn:   # this very card may be on its way into the cart
+        if _ordered(conn, card["user_id"], _date.fromisoformat(card["date"]), card["slot"]):
+            conn.execute("DELETE FROM menu_card WHERE id=? AND id NOT IN (SELECT card_id FROM order_record)", (card["id"],))
+
+
 def _carted(conn, card_id):
     """This card is the meal's dry-run Swiggy cart."""
     return conn.execute("SELECT 1 FROM order_record WHERE card_id=? AND status='dry_run'",
@@ -1130,7 +1157,14 @@ def today(conn, user_id, day, now, dishes_fn, im_fn, stock_fn=None):
                  or (stock_fn and not _ordered(conn, user_id, day, s)
                      and _gone(conn, user_id, day, s, stock_fn))]
         if stale:
-            build_day(conn, user_id, day, dishes_fn, im_fn, slots=stale)
+            try:
+                build_day(conn, user_id, day, dishes_fn, im_fn, slots=stale)
+            except (SwiggyMCPError, RuntimeError) as e:   # Swiggy is down: still show the meals already picked
+                if getattr(e, "expired", False) or not conn.execute(
+                        "SELECT 1 FROM daily_menu m JOIN menu_card c ON c.menu_id=m.id WHERE m.user_id=? AND m.date=?",
+                        (user_id, day.isoformat())).fetchone():
+                    raise
+                print(f"[daily] kept today's cards, couldn't rebuild {stale}: {e}")
     slots = []
     for s in profile["slots"]:
         m = conn.execute("SELECT * FROM daily_menu WHERE user_id=? AND date=? AND slot=?",
@@ -1189,34 +1223,127 @@ def _menu_fresh(conn, user_id, day, slot):
 
 # ---------------------------------------------------------------- consumption
 
+_UNNAMED = ("home meal", "outside meal")   # what "Ate at home" logs when no dish was typed
+# eaten by the piece, counted by the plate: "6 momos" is one plate, not six
+_BITES = {"momo": 6, "dhokla": 4, "tikka": 6, "pakor": 6, "pakod": 6, "golgapp": 6, "pani puri": 6,
+          "almond": 10, "badam": 10, "egg omelet": 2, "egg omlet": 2}
+
+
+def _per_plate(name):
+    """Pieces on a plate: 6 for "chicken momos", None for "dal" or "paneer tikka masala"."""
+    return next((n for b, n in _BITES.items() if re.search(rf"\b{b}\w*$", name)), None)
+
+
+def _portion(name):
+    """'half rice' -> ('rice', 0.5), '6 momos' -> ('momos', 1.0), 'dal' -> ('dal', 1)."""
+    m = re.match(r"(half|\d+) (.+)", name)
+    if not m:
+        return name, 1
+    return m[2], 0.5 if m[1] == "half" else min(int(m[1]) / (_per_plate(m[2]) or 1), 4)
+
+
 def log_food(conn, user_id, day, slot, source, names):
     """Off-app food / nudge answer -> consumption_log (+ off_plan signal per dish)."""
     if slot not in SLOTS:
         raise ValueError(f"slot must be one of {SLOTS}")
-    looks = [nutrition.lookup(conn, n) for n in names]
-    nut = nutrition.add(*[l["nutrients"] for l in looks])
-    conf = min((l["confidence"] for l in looks), default=1.0)
+    at = (user_id, day.isoformat(), slot)
+    rows = conn.execute("SELECT *, created_at > datetime('now', '-10 minutes') AS recent FROM consumption_log "
+                        "WHERE user_id=? AND date=? AND slot=?", at).fetchall()
+    # the same meal told twice counts once: a resend, or food from the order we already logged
+    repeat = next((r for r in rows if names and r["recent"] and _j(r["items"], []) == names), None)
+    ordered = [(r, nutrition._words(i)) for r in rows if r["source"] == "app_order" for i in _j(r["items"], [])]
+    fresh = [n for n in names for w in [nutrition._words(_portion(n)[0])] if not any(w and w <= o for _, o in ordered)]
+    if names and not fresh:
+        repeat = ordered[0][0]
+    if repeat:
+        return {"nutrients": nutrition.add(_j(repeat["nutrients"], {})), "confidence": repeat["confidence"]}
+    names = fresh
+    foods = Counter(names)
+    looks = []
+    for n, count in foods.items():
+        food, servings = _portion(n)
+        l = nutrition.lookup(conn, food, "snack" if len(foods) > 1 else "meal")   # one unknown side isn't a meal
+        looks.append((l, 1 if l["source"] == "default" else count * servings))   # nor is a guess worth multiplying
+    nut = nutrition.add(*[{k: v * q for k, v in l["nutrients"].items()} for l, q in looks])
+    conf = min((l["confidence"] for l, _ in looks), default=1.0)
+    if names and names[0] not in _UNNAMED:   # now we know what the "home meal" was
+        conn.execute("DELETE FROM consumption_log WHERE user_id=? AND date=? AND slot=? AND items IN (?,?)",
+                     (*at, *(json.dumps([u]) for u in _UNNAMED)))
     conn.execute("INSERT INTO consumption_log (user_id, date, slot, source, items, nutrients, "
                  "confidence) VALUES (?,?,?,?,?,?,?)",
-                 (user_id, day.isoformat(), slot, source, json.dumps(names), json.dumps(nut), conf))
+                 (*at, source, json.dumps(names), json.dumps(nut), conf))
     conn.commit()
-    for n in names:
-        record(conn, user_id, "off_plan", "dish", n)
+    for food in dict.fromkeys(_portion(n)[0] for n in names):   # once per dish: 6 roti is not 6 votes for roti
+        if food not in _UNNAMED:
+            record(conn, user_id, "off_plan", "dish", food)
     return {"nutrients": nut, "confidence": conf}
 
 
+_NUMS = {"ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5, "one": 1, "two": 2, "three": 3,
+         "four": 4, "five": 5, "six": 6, "couple": 2, "half": 0.5, "aadha": 0.5, "aadhi": 0.5, "adha": 0.5,
+         "dedh": 1.5, "dhai": 2.5}
+_NUM = rf"(?:\d+(?:\.\d+)?|(?:{'|'.join(_NUMS)})\b)"
+_WEIGHT = {"g": 1 / 200, "gm": 1 / 200, "gms": 1 / 200, "gram": 1 / 200, "grams": 1 / 200, "ml": 1 / 200,
+           "kg": 5, "l": 5, "litre": 5, "liter": 5}   # shortcut: 200 g/ml is one serving of anything
+_ITEM = re.compile(rf"({_NUM})?\s*(?:(?:x|\*)\s*)?(?:({'|'.join(_WEIGHT)}|(?:katori|bowl|plate|cup|slice|piece|serving|"
+                   r"spoon|tablespoon|teaspoon|handful|glasse?)s?|pcs?|tb?sp)\b)?\s*(?:of\b)?\s*(.*)")
+_BREAD = r"(?:roti|chapati|chapathi|phulka|puri|poori|paratha|parantha|naan|idli|dosa)s?"
+_NOISE = re.compile(
+    r"\b(?:i|we|had|ate|eaten|eat|have|having|drank|at|home|for|my|some|a|an|the|just|only|also|today|tonight|this|"
+    r"morning|afternoon|evening|night|breakfast|lunch|dinner|snacks?|was|is|it'?s|it|what|very|so|"
+    r"really|big|small|large|heavy|light|good|nice|tasty|delicious|friends?|family|office|outside|please|log|"
+    r"maine|mene|humne|aaj|abhi|subah|dopahar|raat|shaam|ghar|(?<!chow )mein|me|pe|ko|khaya|khayi|khaye|khai|"
+    r"piya|pi|liya|li|tha|thi|the|hai)\b")
+_NO_FOOD = re.compile(r"(?:nothing|none|no$|skip(?:ped)?|no food|didn'?t|did not|not|kuch(?:h)? (?:nahi|nahin|nai|nhi))\b")
+
+
 def parse_food_text(text):
-    """'had dal and 2 roti at home' -> ['dal', 'roti', 'roti']."""
-    t = re.sub(r"\b(i|had|ate|have|at|home|for|my|some|a|an|the|just|today|breakfast|lunch|dinner|snack)\b",
-               " ", text.lower())
-    out = []
-    for part in re.split(r",| and | with |&|\+", t):
-        part = part.strip(" .!")
-        m = re.match(r"(\d+)\s+(.*)", part)
-        qty, name = (int(m.group(1)), m.group(2)) if m else (1, part)
-        if name:
-            out += [re.sub(r"\s+", " ", name).strip()] * min(qty, 6)
+    """'had dal and 2 roti at home' -> ['dal', 'roti', 'roti']; '1.5 roti' -> ['roti', 'half roti'].
+
+    [] means the user says they ate nothing; text with no food in it is an error, not a skipped meal."""
+    t = re.sub(r"(\d) ?(?:1/2|½)", r"\1.5 ", (text or "").lower()[:500])
+    t = re.sub(r"1/2|½", "half ", t)
+    t = re.sub(r"\bi'?ve\b", "", re.sub(r"\b7 ?up\b", "soft drink", t))
+    t = re.sub(rf"({_NUM}) and (?:a )?half\b", lambda m: str((_NUMS.get(m[1]) or float(m[1])) + 0.5), t)
+    # a clock time is not a quantity
+    t = re.sub(r"\b(?:at|around|by)\s+\d{1,2}(?:[:.]\d\d)?\b(?!\s*[a-z])|\b\d{1,2}(?:[:.]\d\d)?\s*(?:am|pm|baje)\b", " ", t)
+    # "was hungry so i ate 3 samosas": the food follows the verb, unless nothing does ("dal is what I had")
+    after = re.sub(r"^.*?\b(?:had|ate|eaten|drank)\b", "", t, count=1, flags=re.S)
+    out, none = _foods(after)
+    if not out and not none:
+        out, none = _foods(t)
+    if not out and not none:
+        raise ValueError("couldn't read any dish names")
     return out
+
+
+def _foods(t):
+    """-> (dish names, one per serving; whether the text says "nothing")."""
+    t = re.sub(r"\s+", " ", _NOISE.sub(" ", t.replace("\n", ",").replace("-", " ")))
+    t = re.sub(rf"({_NUM}\s*(?:[a-z]+ ){{0,2}}?{_BREAD}) (?=[a-z])", r"\1, ", t)   # "2 roti sabzi": 2 roti, 1 sabzi
+    out, none = [], False
+    parts = [p.strip(" .!?:") for p in re.split(r"[,&+;/]|\b(?:and|with|aur|plus|but|then)\b", t)]
+    # "roti x2", "roti 4 pieces" -> "2 roti", "4 pieces roti"; "dal 2 roti" -> "dal", "2 roti"; "chicken 65" stays
+    parts = [re.sub(r"^([a-z][a-z ]*?) ?(?:[x*] ?)?(\d|1[0-2])(?: ?(pieces?|pcs?|plates?|bowls?|katoris?|cups?|slices?))?$",
+                    r"\2 \3 \1", p) for p in parts]
+    for part in (q for p in parts for q in re.split(rf"(?<=[a-z]) (?=(?!65\b){_NUM}\s*[a-z])", p)):
+        if _NO_FOOD.match(part):
+            none = True
+            continue
+        num, unit, name = _ITEM.fullmatch(part).groups()
+        name = name.strip(" .!?")[:60]
+        if not re.search(r"[^\W\d_]", name):
+            continue
+        qty = (_NUMS.get(num) or float(num)) if num else 1
+        if qty >= 2 and unit in (None, "piece", "pieces", "pc", "pcs") and _per_plate(name):
+            out.append(f"{min(int(qty), 99)} {name}")
+            continue
+        if num and unit in _WEIGHT:
+            qty *= _WEIGHT[unit]
+        if qty > 0:
+            halves = max(1, round(min(qty, 6) * 2))
+            out += [name] * (halves // 2) + [f"half {name}"] * (halves % 2)
+    return out[:30], none
 
 # ---------------------------------------------------------------- ordering
 
@@ -1230,12 +1357,15 @@ def order(*a, **k):
         return _order(*a, **k)
 
 
-def _order(conn, user_id, card_id, food_exec, im_client, address_id, confirm=False, preview=False):
+def _order(conn, user_id, card_id, food_exec, im_client, address_id, confirm=False, preview=False,
+           expected_total=None):
     # confirm must come from a user click (the HTTP order endpoint), never from the agent
     """One tap -> one or two orders (restaurant + Instamart). Honours profile.mode.
 
     preview=True builds the real carts and returns Swiggy's payable totals without
     ordering or recording anything: the summary a live order is confirmed against.
+    expected_total: that summary's total (food + Instamart); a real order is stopped when
+    Swiggy's carts no longer add up to it, because the user agreed to another amount.
     """
     card = get_card(conn, card_id)
     if not card or card["user_id"] != user_id:
@@ -1255,6 +1385,17 @@ def _order(conn, user_id, card_id, food_exec, im_client, address_id, confirm=Fal
     results = []
     food = [i for i in card["items"] if i["source"] == "food"]
     groc = [i for i in card["items"] if i["source"] == "instamart"]
+
+    def agreed(total):
+        if not dry and expected_total is not None and not abs(total - expected_total) <= 1:
+            raise ValueError(f"The total changed from ₹{expected_total:g} to ₹{total:g}. "
+                             "Please review and confirm again.")
+
+    def groc_cart():
+        if im_client is None:
+            return _total(groc)
+        im_client.update_cart(address_id, [{"spinId": i["id"], "quantity": _qty(i)} for i in groc])
+        return payable(im_client.get_cart(), cart_only=dry and not preview)
 
     def attempt(platform, fallback, send, expected):
         # write-ahead: saved as "unknown" (at what it will cost) before Swiggy is asked, so a locked DB,
@@ -1277,22 +1418,29 @@ def _order(conn, user_id, card_id, food_exec, im_client, address_id, confirm=Fal
         f = food[0]
 
         def send_food():
+            groc_total = 0
+            if groc and not dry and expected_total is not None:   # price both carts before ordering from either
+                try:
+                    groc_total = groc_cart()
+                except Exception as e:  # noqa: BLE001 — it won't be ordered, so it isn't in the total either
+                    print(f"[order] card {card_id}: Instamart cart: {e}")
             r = food_exec.place(f["id"], f["restaurant_id"], _total(food),
                                 raw_variant=f.get("raw_variant"), dry_run=dry, note=f.get("note"), address_id=address_id,
                                 extra_items=[{"id": i["id"], "quantity": _qty(i),
-                                              "raw_variant": i.get("raw_variant")} for i in food[1:]])
+                                              "raw_variant": i.get("raw_variant")} for i in food[1:]],
+                                check_total=lambda total: agreed(total + groc_total))
             return (r.get("order_id"), r["status"] if r["status"] != "confirmed" else "placed",
                     r.get("amount") or _total(food), r.get("eta_min"))
         results.append(attempt("food", "https://www.swiggy.com/search?query=" + urllib.parse.quote(f["name"]),
                                send_food, _total(food)))
     if groc:
         def send_groc():
-            amt = _total(groc)
-            if im_client is None:
-                return (None if dry else f"IM-MOCK-{card_id}"), ("dry_run" if dry else "placed"), amt, 15
-            im_client.update_cart(address_id, [{"spinId": i["id"], "quantity": _qty(i)} for i in groc])
+            amt = groc_cart()
             if dry:
                 return None, "dry_run", amt, 15
+            agreed(amt + sum(r["amount"] for r in results))   # plus the restaurant order just placed
+            if im_client is None:
+                return f"IM-MOCK-{card_id}", "placed", amt, 15
             res = im_client.checkout(address_id)
             data = res.get("data") or res
             return str(data.get("orderId") or data.get("order_id") or "IM-?"), "placed", amt, 15

@@ -113,6 +113,7 @@ export default function Home() {
         // without a session the call is refused and the 403 would sign the user out; handleStart pins it later
         if (next?.id && loadSession()?.token) {
           await api.setAddress(next.id).catch(() => {});
+          saveSession({ address: next });   // or the next reload re-pins the old account's address
           if (mountedRef.current) setAddress(next);
         }
       }
@@ -174,6 +175,12 @@ export default function Home() {
       stop = true;
     };
   }, [ready, userId, profileTry]);
+
+  // setup ends at the bottom of a long form: the next screen starts at its top
+  const inSetup = dailyProfile === null || view === "setup";
+  useEffect(() => {
+    window.scrollTo(0, 0); // braces matter: new browsers return a promise, which React would call as cleanup
+  }, [inSetup, view]);
 
   // Re-read the profile before editing: Today can change it (a diet-plan upload adds
   // allergies), and saving the stale copy from boot would drop them. No fresh copy, no form.
